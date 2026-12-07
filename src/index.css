@@ -1,0 +1,157 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --win-bg: #1c1c1c;
+  --win-surface: #252525;
+  --win-surface-hover: #2c2c2c;
+  --win-border: #383838;
+  --win-accent: #60cdff;
+  --win-accent-hover: #77d4ff;
+  --win-accent-text: #001f2b;
+  --win-text: #f3f3f3;
+  --win-text-muted: #a6a6a6;
+  --scrollbar-thumb: #555555;
+  --scrollbar-track: #1c1c1c;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background-color: var(--win-bg);
+  color: var(--win-text);
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+:where(button, a, input, [tabindex]):focus-visible {
+  outline: 2px solid var(--win-accent);
+  outline-offset: 2px;
+}
+
+/* Вкладки фильтра: нижняя черта через border (сохраняется в Forced Colors Mode) */
+.win-tab {
+  position: relative;
+}
+
+.win-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid var(--win-accent);
+}
+
+/* Нативный <progress> под стиль Windows 11 */
+progress.win-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  border-radius: 9999px;
+  background: #333333;
+  container-type: inline-size;
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-duration: 1.4s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-spin {
+    animation: none !important;
+  }
+
+  progress.win-progress {
+    --progress-bar-indeterminate-duration: 10s;
+  }
+}
+
+progress.win-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.win-progress::-webkit-progress-value {
+  background: var(--win-accent);
+  border-radius: 9999px;
+  transition: inline-size 0.12s linear;
+}
+
+progress.win-progress::-moz-progress-bar {
+  background: var(--win-accent);
+  border-radius: 9999px;
+  transition: inline-size 0.12s linear;
+}
+
+progress.win-progress:indeterminate::-webkit-progress-value {
+  inline-size: var(--progress-bar-indeterminate-size);
+  margin-right: auto;
+  animation: progress-bar-indeterminate var(--progress-bar-indeterminate-duration) infinite linear;
+}
+
+progress.win-progress:indeterminate::-moz-progress-bar {
+  inline-size: var(--progress-bar-indeterminate-size);
+  margin-right: auto;
+  animation: progress-bar-indeterminate var(--progress-bar-indeterminate-duration) infinite linear;
+}
+
+@keyframes progress-bar-indeterminate {
+  from {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+    translate: -100%;
+  }
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+    translate: 100cqi;
+  }
+}
+
+/* Модальный <dialog>: предотвращение прокрутки фона */
+dialog.win-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.win-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Компактные уведомления (только compositor opacity + translate) */
+.win-toast {
+  opacity: 1;
+  transition: opacity 0.4s ease-out;
+
+  @media (prefers-reduced-motion: no-preference) {
+    translate: 0 0;
+    transition:
+      opacity 0.4s ease-out,
+      translate 0.35s ease-out;
+  }
+}
+
+@starting-style {
+  .win-toast {
+    opacity: 0;
+    @media (prefers-reduced-motion: no-preference) {
+      translate: 0 8px;
+    }
+  }
+}
+
+.win-toast[data-closing="true"] {
+  opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    translate: 0 4px;
+  }
+}
+
+@media (forced-colors: active) {
+  .win-card,
+  .win-badge,
+  .win-btn,
+  .win-dialog,
+  .win-toast {
+    border: 1px solid ButtonText;
+  }
+}

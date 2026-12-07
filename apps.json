@@ -1,0 +1,283 @@
+[
+  {
+    "id": "notepad-plus-plus",
+    "name": "Notepad++",
+    "category": "Разработка",
+    "description": "Быстрый текстовый редактор и редактор исходного кода с подсветкой синтаксиса.",
+    "registry_patterns": ["Notepad++ (64-bit x64)*", "Notepad++*"],
+    "process_name": "notepad++.exe",
+    "repo": "notepad-plus-plus/notepad-plus-plus",
+    "installer_mask": "npp.*.Installer.x64.exe",
+    "silent_args": ["/S", "/noUpdater"]
+  },
+  {
+    "id": "sharex",
+    "name": "ShareX",
+    "category": "Утилиты",
+    "description": "Инструмент для снимков экрана, записи видео и быстрой работы со скриншотами.",
+    "registry_patterns": ["ShareX*"],
+    "process_name": "ShareX.exe",
+    "repo": "ShareX/ShareX",
+    "installer_mask": "ShareX-*-setup-x64.exe",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NORUN"]
+  },
+  {
+    "id": "obs-studio",
+    "name": "OBS Studio",
+    "category": "Медиа",
+    "description": "Программа для записи экрана и прямых трансляций.",
+    "registry_patterns": ["OBS Studio*"],
+    "process_name": "obs64.exe",
+    "repo": "obsproject/obs-studio",
+    "installer_mask": "OBS-Studio-*-Windows-x64-Installer.exe",
+    "silent_args": ["/S"]
+  },
+  {
+    "id": "7zip",
+    "name": "7-Zip",
+    "category": "Утилиты",
+    "description": "Легкий и быстрый архиватор с поддержкой форматов 7z, zip, rar и tar.",
+    "registry_patterns": ["7-Zip*"],
+    "process_name": "7zFM.exe",
+    "repo": "ip7z/7zip",
+    "installer_mask": "7z*-x64.exe",
+    "silent_args": ["/S"]
+  },
+  {
+    "id": "telegram-desktop",
+    "name": "Telegram Desktop",
+    "category": "Интернет",
+    "description": "Официальный десктопный клиент мессенджера Telegram.",
+    "registry_patterns": ["Telegram Desktop*"],
+    "process_name": "Telegram.exe",
+    "repo": "telegramdesktop/tdesktop",
+    "installer_mask": "td-setup-win-x64-*.exe",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+  },
+  {
+    "id": "powertoys",
+    "name": "Microsoft PowerToys",
+    "category": "Утилиты",
+    "description": "Набор системных утилит от Microsoft для продуктивной работы в Windows.",
+    "registry_patterns": ["PowerToys*", "Microsoft PowerToys*"],
+    "process_name": "PowerToys.exe",
+    "repo": "microsoft/PowerToys",
+    "installer_mask": "PowerToysSetup-*-x64.exe",
+    "silent_args": ["/quiet", "/norestart"]
+  },
+  {
+    "id": "localsend",
+    "name": "LocalSend",
+    "category": "Интернет",
+    "description": "Безопасный обмен файлами с устройствами в локальной сети без интернета.",
+    "registry_patterns": ["LocalSend*"],
+    "process_name": "localsend_app.exe",
+    "repo": "localsend/localsend",
+    "installer_mask": "LocalSend-[0-9]*-windows-x86-64.exe",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+  },
+  {
+    "id": "keepassxc",
+    "name": "KeePassXC",
+    "category": "Безопасность",
+    "description": "Локальный менеджер паролей с открытым исходным кодом и шифрованием базы.",
+    "registry_patterns": ["KeePassXC*"],
+    "process_name": "KeePassXC.exe",
+    "repo": "keepassxreboot/keepassxc",
+    "installer_mask": "KeePassXC-*-x64.msi",
+    "silent_args": []
+  },
+  {
+    "id": "audacity",
+    "name": "Audacity",
+    "category": "Медиа",
+    "description": "Многодорожечный аудиоредактор для записи и обработки звука.",
+    "registry_patterns": ["Audacity*"],
+    "process_name": "Audacity.exe",
+    "repo": "audacity/audacity",
+    "installer_mask": "audacity-win-*-x86_64.msi",
+    "silent_args": []
+  },
+  {
+    "id": "handbrake",
+    "name": "HandBrake",
+    "category": "Медиа",
+    "description": "Видеоконвертер и транскодер с поддержкой современных кодеков.",
+    "registry_patterns": ["HandBrake*"],
+    "process_name": "HandBrake.exe",
+    "repo": "HandBrake/HandBrake",
+    "installer_mask": "HandBrake-*-x86_64-Win_GUI.exe",
+    "silent_args": ["/S"]
+  },
+  {
+    "id": "git",
+    "name": "Git for Windows",
+    "category": "Разработка",
+    "description": "Распределенная система контроля версий Git и утилиты командной строки.",
+    "registry_patterns": ["Git", "Git version *"],
+    "process_name": "git.exe",
+    "repo": "git-for-windows/git",
+    "installer_mask": "Git-*-64-bit.exe",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCANCEL"]
+  },
+  {
+    "id": "playnite",
+    "name": "Playnite",
+    "category": "Игры",
+    "description": "Единый менеджер игровой библиотеки с поддержкой Steam, Epic и эмуляторов.",
+    "registry_patterns": ["Playnite*"],
+    "process_name": "Playnite.DesktopApp.exe",
+    "repo": "JosefNemec/Playnite",
+    "installer_mask": "Playnite*.exe",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+  },
+  {
+    "id": "copyq",
+    "name": "CopyQ",
+    "category": "Утилиты",
+    "description": "Продвинутый менеджер буфера обмена с историей, поиском и тегами.",
+    "registry_patterns": ["CopyQ*"],
+    "process_name": "copyq.exe",
+    "repo": "hluk/CopyQ",
+    "installer_mask": "copyq-*-setup.exe",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+  },
+  {
+    "id": "bcuninstaller",
+    "name": "Bulk Crap Uninstaller",
+    "category": "Утилиты",
+    "description": "Пакетное удаление программ и глубокая очистка оставшихся файлов и ключей.",
+    "registry_patterns": ["BCUninstaller*", "Bulk Crap Uninstaller*"],
+    "process_name": "BCUninstaller.exe",
+    "repo": "BCUninstaller/Bulk-Crap-Uninstaller",
+    "installer_mask": "BCUninstaller_*_setup.exe",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+  },
+  {
+    "id": "amnezia-vpn",
+    "name": "AmneziaVPN",
+    "category": "Безопасность",
+    "description": "Клиент для создания и подключения к собственным защищенным VPN-серверам.",
+    "registry_patterns": ["AmneziaVPN*", "Amnezia VPN*"],
+    "process_name": "AmneziaVPN.exe",
+    "repo": "amnezia-vpn/amnezia-client",
+    "installer_mask": "AmneziaVPN_*_windows_x64.exe",
+    "silent_args": []
+  },
+  {
+    "id": "rustarch",
+    "name": "RustArch",
+    "category": "Утилиты",
+    "description": "Быстрый архиватор на Rust с поддержкой 7z, ZIP, Zstd и многотомных архивов.",
+    "registry_patterns": ["RustArch", "RustArch *"],
+    "process_name": "RustArch.exe",
+    "repo": "qpwqp069-sys/RustArch",
+    "installer_mask": "RustArch_Setup_v*.exe",
+    "install_mode": "silent",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+  },
+  {
+    "id": "antigravity-bypass-russia",
+    "name": "Antigravity Bypass Russia",
+    "category": "Интернет",
+    "description": "Утилита для доступа к Google Antigravity и Gemini в России без VPN.",
+    "process_name": "antigravity-bypass-windows.exe",
+    "repo": "vezlin1/antigravity-bypass-russia",
+    "installer_mask": "antigravity-bypass-windows.exe",
+    "install_mode": "download"
+  },
+  {
+    "id": "rufus",
+    "name": "Rufus",
+    "category": "Утилиты",
+    "description": "Компактная портативная утилита для создания загрузочных USB-накопителей.",
+    "process_name": "",
+    "repo": "pbatard/rufus",
+    "installer_mask": "rufus-*.exe",
+    "installer_exclude": ["*p.exe", "*_arm64*", "*_x86*", "*.sig"],
+    "install_mode": "download"
+  },
+  {
+    "id": "fancontrol",
+    "name": "Fan Control",
+    "category": "Утилиты",
+    "description": "Гибкое управление скоростью вентиляторов CPU, GPU и корпуса с кривыми нагрева.",
+    "registry_patterns": ["FanControl*", "Fan Control*"],
+    "process_name": "FanControl.exe",
+    "repo": "Rem0o/FanControl.Releases",
+    "installer_mask": "FanControl_*_net_4_8_Installer.exe",
+    "install_mode": "silent",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+  },
+  {
+    "id": "qbittorrent",
+    "name": "qBittorrent",
+    "category": "Интернет",
+    "description": "Открытый и лёгкий BitTorrent-клиент без рекламы со встроенным поиском.",
+    "registry_patterns": ["qBittorrent", "qBittorrent *"],
+    "process_name": "qbittorrent.exe",
+    "repo": "qbittorrent/qBittorrent",
+    "installer_mask": "qbittorrent_*_x64_setup.exe",
+    "installer_exclude": ["*_lt12*", "*.asc"],
+    "install_mode": "silent",
+    "silent_args": ["/S"]
+  },
+  {
+    "id": "everything",
+    "name": "Everything",
+    "category": "Утилиты",
+    "description": "Мгновенный поиск файлов и папок на дисках NTFS по имени в реальном времени.",
+    "homepage_url": "https://www.voidtools.com/",
+    "registry_patterns": ["Everything", "Everything 1.*", "Everything (x64)*"],
+    "process_name": "Everything.exe",
+    "install_mode": "silent",
+    "silent_args": ["/S"],
+    "source": {
+      "type": "text_feed",
+      "url": "https://www.voidtools.com/Changes.txt",
+      "version_regex": "Version\\s+([0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+)",
+      "download_url_template": "https://www.voidtools.com/Everything-{version}.x64-Setup.exe",
+      "allowed_hosts": ["www.voidtools.com", "voidtools.com"]
+    }
+  },
+  {
+    "id": "vlc",
+    "name": "VLC media player",
+    "category": "Медиа",
+    "description": "Универсальный медиаплеер с поддержкой большинства аудио- и видеоформатов.",
+    "homepage_url": "https://www.videolan.org/vlc/",
+    "registry_patterns": ["VLC media player*"],
+    "process_name": "vlc.exe",
+    "install_mode": "silent",
+    "silent_args": ["/L=1033", "/S"],
+    "source": {
+      "type": "text_feed",
+      "url": "https://update.videolan.org/vlc/status-win-x64",
+      "version_regex": "^([0-9]+\\.[0-9]+(?:\\.[0-9]+)*)",
+      "download_url_regex": "(https?://get\\.videolan\\.org/vlc/[^\\s\"<>]+-win64\\.exe)",
+      "force_https": true,
+      "allow_mirror_redirects": true,
+      "sha256_url_template": "https://download.videolan.org/pub/videolan/vlc/{version}/win64/vlc-{version}-win64.exe.sha256",
+      "allowed_hosts": ["videolan.org", "update.videolan.org", "get.videolan.org", "download.videolan.org"]
+    }
+  },
+  {
+    "id": "wiztree",
+    "name": "WizTree",
+    "category": "Утилиты",
+    "description": "Сверхбыстрый анализатор дискового пространства и больших файлов на диске.",
+    "homepage_url": "https://diskanalyzer.com/",
+    "registry_patterns": ["WizTree*"],
+    "process_name": "WizTree64.exe",
+    "install_mode": "silent",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+    "source": {
+      "type": "text_feed",
+      "url": "https://diskanalyzer.com/download",
+      "version_regex": "files/wiztree_([0-9]+_[0-9]+(?:_[0-9]+)?)_setup\\.exe",
+      "version_underscore_to_dot": true,
+      "download_url_regex": "href=\"(files/wiztree_[0-9_]+_setup\\.exe)\"",
+      "allowed_hosts": ["diskanalyzer.com", "antibodysoftware-17031.kxcdn.com"]
+    }
+  }
+]

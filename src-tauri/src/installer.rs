@@ -1,0 +1,417 @@
+use crate::config::{AppConfig, InstallMode};
+use crate::downloads_state::{
+    get_recorded_file_path, resolve_downloads_dir, sanitize_download_filename,
+    save_download_record_and_cleanup_old,
+};
+use crate::github::{
+    build_unique_temp_path, download_to_path_streaming, emit_progress, InstallProgressEvent,
+    InstallStage,
+};
+use crate::sources::resolve_download_target;
+use crate::version::normalize_version;
+use reqwest::Client;
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::AppHandle;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MAX_CAPTURE_BYTES: usize = 8192;
+const MAX_SNIPPET_CHARS: usize = 240;
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Состояние очереди установок: гарантирует строго последовательное скачивание и установку.
+pub struct InstallLock(pub Mutex<()>);
+
+impl InstallLock {
+    pub fn new() -> Self {
+        Self(Mutex::new(()))
+    }
+}
+
+/// Скачивает и (для `silent`/`interactive`) устанавливает/обновляет программу под блокировкой очереди.
+/// В режиме `download` файл сохраняется напрямую в папку пользователя «Загрузки».
+pub async fn download_and_install_sequential(
+    app: &AppConfig,
+    known_tag: Option<String>,
+    head_client: &Client,
+    download_client: &Client,
+    install_lock: &InstallLock,
+    app_handle: &AppHandle,
+) -> Result<String, String> {
+    let _queue_guard = install_lock.0.lock().await;
+
+    let result =
+        execute_install_pipeline(app, known_tag, head_client, download_client, app_handle).await;
+
+    match &result {
+        Ok(_) => emit_progress(
+            app_handle,
+            InstallProgressEvent {
+                app_id: app.id.clone(),
+                stage: InstallStage::Completed,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                percent: Some(100.0),
+                message: None,
+            },
+        ),
+        Err(err) => emit_progress(
+            app_handle,
+            InstallProgressEvent {
+                app_id: app.id.clone(),
+                stage: InstallStage::Failed,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                percent: None,
+                message: Some(err.clone()),
+            },
+        ),
+    }
+
+    result
+}
+
+async fn execute_install_pipeline(
+    app: &AppConfig,
+    known_tag: Option<String>,
+    head_client: &Client,
+    download_client: &Client,
+    app_handle: &AppHandle,
+) -> Result<String, String> {
+    let resolved =
+        resolve_download_target(head_client, download_client, app, known_tag).await?;
+
+    if app.effective_install_mode() == InstallMode::Download {
+        execute_portable_download(app, &resolved, download_client, app_handle).await?;
+        return Ok(resolved.tag);
+    }
+
+    let temp_path = build_unique_temp_path(&app.id, &resolved.filename);
+    let temp_guard = download_to_path_streaming(
+        download_client,
+        &resolved.url,
+        &resolved.policy,
+        temp_path,
+        &app.id,
+        resolved.expected_sha256.as_deref(),
+        resolved.suggest_vpn_on_timeout,
+        app_handle,
+    )
+    .await?;
+
+    emit_progress(
+        app_handle,
+        InstallProgressEvent {
+            app_id: app.id.clone(),
+            stage: InstallStage::Installing,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: None,
+            message: None,
+        },
+    );
+
+    let effective_args = if app.effective_install_mode() == InstallMode::Interactive {
+        &[][..]
+    } else {
+        &app.silent_args[..]
+    };
+
+    run_installer(&temp_guard.path, effective_args, &app.name).await?;
+    Ok(resolved.tag)
+}
+
+async fn execute_portable_download(
+    app: &AppConfig,
+    resolved: &crate::sources::ResolvedDownload,
+    download_client: &Client,
+    app_handle: &AppHandle,
+) -> Result<(), String> {
+    let safe_filename = sanitize_download_filename(&resolved.filename)?;
+    let downloads_dir = resolve_downloads_dir()?;
+    let old_file_path = get_recorded_file_path(&app.id)?;
+
+    let target_path = downloads_dir.join(&safe_filename);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let part_path = downloads_dir.join(format!(
+        "{safe_filename}.{}.{nonce}.obnovshik.part",
+        std::process::id()
+    ));
+
+    let mut part_guard = download_to_path_streaming(
+        download_client,
+        &resolved.url,
+        &resolved.policy,
+        part_path,
+        &app.id,
+        resolved.expected_sha256.as_deref(),
+        resolved.suggest_vpn_on_timeout,
+        app_handle,
+    )
+    .await?;
+
+    std::fs::rename(&part_guard.path, &target_path).map_err(|err| {
+        format!(
+            "Не удалось сохранить файл «{safe_filename}» в папку «Загрузки» (возможно, программа сейчас запущена): {err}"
+        )
+    })?;
+    part_guard.disarm();
+
+    let clean_version = normalize_version(&resolved.tag)
+        .map(|v| v.clean)
+        .unwrap_or_else(|_| resolved.tag.clone());
+
+    save_download_record_and_cleanup_old(
+        &app.id,
+        clean_version,
+        resolved.tag.clone(),
+        &target_path,
+        safe_filename,
+        old_file_path.as_deref(),
+        &downloads_dir,
+    )
+}
+
+/// Запускает `.msi` (через `msiexec /i <путь> /qn /norestart`), либо `.exe` с `silent_args`,
+/// либо интерактивный мастер `.exe` при пустом `silent_args` и ждёт его завершения.
+async fn run_installer(
+    installer_path: &Path,
+    silent_args: &[String],
+    app_name: &str,
+) -> Result<(), String> {
+    let is_msi = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
+    let is_interactive_exe = !is_msi && silent_args.is_empty();
+
+    if is_msi {
+        let path_str = installer_path.to_str().ok_or_else(|| {
+            format!("Некорректный путь к MSI-установщику для «{app_name}»")
+        })?;
+        let args = vec![
+            "/i".to_string(),
+            path_str.to_string(),
+            "/qn".to_string(),
+            "/norestart".to_string(),
+        ];
+        run_process_with_output(Path::new("msiexec"), &args, false, app_name, "Установщик").await
+    } else {
+        run_process_with_output(
+            installer_path,
+            silent_args,
+            is_interactive_exe,
+            app_name,
+            "Установщик",
+        )
+        .await
+    }
+}
+
+/// Запускает дочерний процесс установщика или деинсталлятора, при тихом режиме скрывает консоль,
+/// ждёт завершения и захватывает `stderr`/`stdout` при ненулевом коде возврата.
+pub(crate) async fn run_process_with_output(
+    program: &Path,
+    args: &[String],
+    is_interactive: bool,
+    app_name: &str,
+    tool_label: &str,
+) -> Result<(), String> {
+    let mut command = tokio::process::Command::new(program);
+    if !args.is_empty() {
+        command.args(args.iter().map(OsStr::new));
+    }
+
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    if !is_interactive {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let action_noun = if tool_label == "Деинсталлятор" {
+        "удаление"
+    } else {
+        "установка"
+    };
+
+    let mut child = command.spawn().map_err(|err| {
+        if err.raw_os_error() == Some(740) || err.kind() == ErrorKind::PermissionDenied {
+            format!(
+                "Недостаточно прав администратора для запуска «{app_name}» (ошибка 740). В режиме разработки (tauri dev) запустите терминал от имени администратора."
+            )
+        } else {
+            format!("Не удалось запустить {tool_label} для «{app_name}»: {err}")
+        }
+    })?;
+
+    let stdout_handle = spawn_pipe_reader(child.stdout.take());
+    let stderr_handle = spawn_pipe_reader(child.stderr.take());
+
+    let status = child.wait().await.map_err(|err| {
+        format!("Ошибка ожидания завершения ({tool_label}) для «{app_name}»: {err}")
+    })?;
+
+    match status.code() {
+        Some(0) | Some(3010) => {
+            abort_reader(stdout_handle);
+            abort_reader(stderr_handle);
+            Ok(())
+        }
+        other_code => {
+            let stderr_text = collect_stream_output(stderr_handle).await;
+            let stdout_text = collect_stream_output(stdout_handle).await;
+            Err(format_process_error(
+                tool_label,
+                action_noun,
+                app_name,
+                other_code,
+                &stderr_text,
+                &stdout_text,
+            ))
+        }
+    }
+}
+
+fn spawn_pipe_reader<R>(reader: Option<R>) -> Option<JoinHandle<Vec<u8>>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let mut reader = reader?;
+    Some(tokio::spawn(async move {
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while let Ok(read_len) = reader.read(&mut chunk).await {
+            if read_len == 0 {
+                break;
+            }
+            if captured.len() < MAX_CAPTURE_BYTES {
+                let remaining = MAX_CAPTURE_BYTES - captured.len();
+                let to_copy = remaining.min(read_len);
+                captured.extend_from_slice(&chunk[..to_copy]);
+            }
+        }
+        captured
+    }))
+}
+
+fn abort_reader(handle: Option<JoinHandle<Vec<u8>>>) {
+    if let Some(h) = handle {
+        h.abort();
+    }
+}
+
+async fn collect_stream_output(handle: Option<JoinHandle<Vec<u8>>>) -> String {
+    let Some(mut handle) = handle else {
+        return String::new();
+    };
+
+    match tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut handle).await {
+        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(Err(_)) => String::new(),
+        Err(_) => {
+            handle.abort();
+            String::new()
+        }
+    }
+}
+
+fn format_process_error(
+    tool_label: &str,
+    action_noun: &str,
+    app_name: &str,
+    exit_code: Option<i32>,
+    stderr: &str,
+    stdout: &str,
+) -> String {
+    let base = match exit_code {
+        Some(code) => format!("{tool_label} «{app_name}» завершился с кодом ошибки {code}"),
+        None => format!("Операция ({action_noun}) для «{app_name}» была прервана системой"),
+    };
+
+    let snippet = pick_output_snippet(stderr, stdout);
+    match snippet {
+        Some(details) => format!("{base}: {details}"),
+        None => base,
+    }
+}
+
+#[cfg(test)]
+fn format_installer_error(
+    app_name: &str,
+    exit_code: Option<i32>,
+    stderr: &str,
+    stdout: &str,
+) -> String {
+    format_process_error("Установщик", "установка", app_name, exit_code, stderr, stdout)
+}
+
+fn pick_output_snippet(stderr: &str, stdout: &str) -> Option<String> {
+    let clean_err = normalize_snippet(stderr);
+    if !clean_err.is_empty() {
+        return Some(clean_err);
+    }
+    let clean_out = normalize_snippet(stdout);
+    if !clean_out.is_empty() {
+        return Some(clean_out);
+    }
+    None
+}
+
+fn normalize_snippet(raw: &str) -> String {
+    let collapsed = raw
+        .replace('\0', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut chars = collapsed.chars();
+    let truncated: String = chars.by_ref().take(MAX_SNIPPET_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_installer_error_with_stderr_or_stdout() {
+        let with_err = format_installer_error(
+            "AmneziaVPN",
+            Some(1),
+            "  Unknown\n  option: --confirm-command \0",
+            "ignored stdout",
+        );
+        assert_eq!(
+            with_err,
+            "Установщик «AmneziaVPN» завершился с кодом ошибки 1: Unknown option: --confirm-command"
+        );
+
+        let with_out = format_installer_error("App", Some(2), "   ", "Failed to unpack");
+        assert_eq!(
+            with_out,
+            "Установщик «App» завершился с кодом ошибки 2: Failed to unpack"
+        );
+
+        let without_output = format_installer_error("App", Some(1603), "", "");
+        assert_eq!(
+            without_output,
+            "Установщик «App» завершился с кодом ошибки 1603"
+        );
+    }
+}

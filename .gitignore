@@ -1,0 +1,24 @@
+# Dependencies & frontend build artifacts
+node_modules/
+dist/
+dist-installer/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Logs, temporary & OS files
+*.log
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor & AI assistant metadata
+.gemini/
+.vscode/
+.idea/

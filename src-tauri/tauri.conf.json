@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Обновщик",
+  "version": "1.2.1",
+  "identifier": "com.obnovshik.updater",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Обновщик",
+        "width": 840,
+        "height": 680,
+        "minWidth": 620,
+        "minHeight": 460,
+        "resizable": true,
+        "backgroundColor": "#1C1C1C"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "shortDescription": "Менеджер обновлений программ для Windows",
+    "longDescription": "Минималистичный менеджер установки и обновлений программ для Windows на базе GitHub Releases и официальных источников.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

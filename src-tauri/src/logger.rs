@@ -1,0 +1,679 @@
+use crate::downloads_state::resolve_downloads_dir;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+const APP_DIR_NAME: &str = "Obnovshik";
+const LEGACY_APP_DIR_NAME: &str = "Обновщик";
+const DOWNLOADS_STATE_FILE: &str = "downloads_state.json";
+const LOG_FILE_NAME: &str = "obnovshik.log";
+const MAX_LOG_BYTES: u64 = 128 * 1024;
+const MAX_READ_LOG_BYTES: usize = 200 * 1024;
+const MAX_EXPORT_LOG_BYTES: usize = 2 * 1024 * 1024;
+
+static LOG_MUTEX: Mutex<()> = Mutex::new(());
+static START_TIME: OnceLock<Instant> = OnceLock::new();
+
+/// Результат экспорта диагностического лога в папку «Загрузки».
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ExportedLogFile {
+    pub file_name: String,
+    pub file_path: String,
+}
+
+fn resolve_base_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Возвращает путь к директории данных приложения `%LOCALAPPDATA%\Obnovshik` (или `%TEMP%\Obnovshik`).
+pub fn app_data_dir() -> PathBuf {
+    resolve_base_data_dir().join(APP_DIR_NAME)
+}
+
+/// Возвращает устаревший путь к директории данных `%LOCALAPPDATA%\Обновщик` для миграции.
+pub fn legacy_app_data_dir() -> PathBuf {
+    resolve_base_data_dir().join(LEGACY_APP_DIR_NAME)
+}
+
+/// Возвращает путь к диагностическому логу в `%LOCALAPPDATA%\Obnovshik\obnovshik.log`.
+pub fn log_file_path() -> PathBuf {
+    app_data_dir().join(LOG_FILE_NAME)
+}
+
+/// Возвращает строковое представление пути к лог-файлу для показа в сообщениях об ошибках.
+pub fn log_path_display() -> String {
+    log_file_path().display().to_string()
+}
+
+fn current_exe_display() -> String {
+    std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|err| format!("<не удалось определить: {err}>"))
+}
+
+/// Инициализирует сессию логирования на старте приложения, при необходимости ограничивает размер файла
+/// и запускает безопасную одноразовую миграцию `downloads_state.json`.
+pub fn init_session() {
+    let _ = START_TIME.set(Instant::now());
+    let data_dir = app_data_dir();
+    let path = data_dir.join(LOG_FILE_NAME);
+    let exe_display = current_exe_display();
+
+    {
+        let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let too_large = std::fs::metadata(&path)
+            .map(|meta| meta.len() >= MAX_LOG_BYTES)
+            .unwrap_or(false);
+
+        let file_res = if too_large {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+        } else {
+            OpenOptions::new().create(true).append(true).open(&path)
+        };
+
+        if let Ok(mut file) = file_res {
+            let _ = writeln!(
+                file,
+                "=== Запуск Обновщик v{} (PID {}) ===",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id()
+            );
+            let _ = writeln!(
+                file,
+                "Окружение: version={}, exe={}, app_data_dir={}",
+                env!("CARGO_PKG_VERSION"),
+                exe_display,
+                data_dir.display()
+            );
+        }
+    }
+
+    migrate_legacy_downloads_state();
+}
+
+/// Одноразово переносит `downloads_state.json` из `%LOCALAPPDATA%\Обновщик` в `%LOCALAPPDATA%\Obnovshik`,
+/// если целевой файл ещё отсутствует. Ошибки не прерывают запуск и фиксируются в логе.
+pub fn migrate_legacy_downloads_state() {
+    let legacy_dir = legacy_app_data_dir();
+    let new_dir = app_data_dir();
+
+    match migrate_downloads_state_between_dirs(&legacy_dir, &new_dir) {
+        Ok(true) => log_line(&format!(
+            "Выполнена миграция {DOWNLOADS_STATE_FILE} из {} в {}",
+            legacy_dir.display(),
+            new_dir.display()
+        )),
+        Ok(false) => {}
+        Err(err) => log_line(&format!("Ошибка миграции {DOWNLOADS_STATE_FILE}: {err}")),
+    }
+}
+
+fn migrate_downloads_state_between_dirs(legacy_dir: &Path, new_dir: &Path) -> Result<bool, String> {
+    let legacy_file = legacy_dir.join(DOWNLOADS_STATE_FILE);
+    let new_file = new_dir.join(DOWNLOADS_STATE_FILE);
+
+    match new_file.try_exists() {
+        Ok(true) => return Ok(false),
+        Ok(false) => {}
+        Err(err) => {
+            return Err(format!(
+                "не удалось проверить целевой файл {}: {err}",
+                new_file.display()
+            ));
+        }
+    }
+
+    match legacy_file.try_exists() {
+        Ok(false) => return Ok(false),
+        Ok(true) => {}
+        Err(err) => {
+            return Err(format!(
+                "не удалось проверить старый файл {}: {err}",
+                legacy_file.display()
+            ));
+        }
+    }
+
+    std::fs::create_dir_all(new_dir).map_err(|err| {
+        format!(
+            "не удалось создать директорию {}: {err}",
+            new_dir.display()
+        )
+    })?;
+
+    let temp_file = new_dir.join(format!("{DOWNLOADS_STATE_FILE}.migrate.tmp"));
+    if let Err(err) = std::fs::copy(&legacy_file, &temp_file) {
+        let _ = std::fs::remove_file(&temp_file);
+        return Err(format!(
+            "не удалось скопировать {} во временный файл {}: {err}",
+            legacy_file.display(),
+            temp_file.display()
+        ));
+    }
+
+    if let Err(err) = std::fs::rename(&temp_file, &new_file) {
+        let _ = std::fs::remove_file(&temp_file);
+        return Err(format!(
+            "не удалось завершить перенос во {} : {err}",
+            new_file.display()
+        ));
+    }
+
+    Ok(true)
+}
+
+/// Добавляет диагностическую строку в лог-файл с временной меткой от запуска процесса.
+pub fn log_line(message: &str) {
+    let path = log_file_path();
+    let elapsed_ms = START_TIME
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis();
+
+    let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let truncate_needed = std::fs::metadata(&path)
+        .map(|meta| meta.len() >= MAX_LOG_BYTES)
+        .unwrap_or(false);
+
+    let mut options = OpenOptions::new();
+    options.create(true).write(true);
+    if truncate_needed {
+        options.truncate(true);
+    } else {
+        options.append(true);
+    }
+
+    if let Ok(mut file) = options.open(&path) {
+        if truncate_needed {
+            let _ = writeln!(file, "--- Лог сброшен из-за превышения лимита 128 КБ ---");
+        }
+        let _ = writeln!(file, "[+{elapsed_ms}мс] {message}");
+    }
+}
+
+/// Безопасно читает диагностический лог (последние ~200 КБ) для просмотра в интерфейсе.
+pub fn read_app_log() -> Result<String, String> {
+    let path = log_file_path();
+    let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    read_app_log_from_path(&path, MAX_READ_LOG_BYTES)
+}
+
+fn format_empty_log_notice(path: &Path, status_note: &str) -> String {
+    format!(
+        "Обновщик v{}\nИсполняемый файл: {}\nПуть к логу: {}\n\n{status_note}",
+        env!("CARGO_PKG_VERSION"),
+        current_exe_display(),
+        path.display()
+    )
+}
+
+fn decode_log_tail_utf8(raw: &[u8]) -> String {
+    let mut start = 0usize;
+    while start < raw.len() && (raw[start] & 0xC0) == 0x80 {
+        start += 1;
+    }
+
+    let aligned = &raw[start..];
+    if let Some(nl_pos) = aligned.iter().position(|&b| b == b'\n') {
+        if nl_pos <= 4096 && nl_pos + 1 < aligned.len() {
+            return String::from_utf8_lossy(&aligned[nl_pos + 1..]).into_owned();
+        }
+    }
+
+    String::from_utf8_lossy(aligned).into_owned()
+}
+
+fn read_tail_bytes(path: &Path, max_bytes: usize) -> Result<Option<(Vec<u8>, bool)>, String> {
+    let mut file = match OpenOptions::new().read(true).open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "Не удалось открыть файл лога {}: {err}",
+                path.display()
+            ));
+        }
+    };
+
+    let len = file
+        .metadata()
+        .map_err(|err| format!("Не удалось получить размер лога {}: {err}", path.display()))?
+        .len();
+
+    if len == 0 {
+        return Ok(Some((Vec::new(), false)));
+    }
+
+    let truncated = len > max_bytes as u64;
+    if truncated {
+        let offset = len.saturating_sub(max_bytes as u64);
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|err| format!("Не удалось перейти к концу лога {}: {err}", path.display()))?;
+    }
+
+    let mut buffer = Vec::new();
+    file.read_to_end(&mut buffer)
+        .map_err(|err| format!("Не удалось прочитать файл лога {}: {err}", path.display()))?;
+
+    Ok(Some((buffer, truncated)))
+}
+
+fn read_app_log_from_path(log_path: &Path, max_bytes: usize) -> Result<String, String> {
+    match read_tail_bytes(log_path, max_bytes)? {
+        None => Ok(format_empty_log_notice(
+            log_path,
+            "Файл диагностического лога пока отсутствует и не содержит записей.",
+        )),
+        Some((bytes, _)) if bytes.is_empty() => Ok(format_empty_log_notice(
+            log_path,
+            "Файл диагностического лога пока пуст.",
+        )),
+        Some((bytes, truncated)) => {
+            let text = if truncated {
+                let tail = decode_log_tail_utf8(&bytes);
+                let approx_kb = max_bytes / 1024;
+                format!("[... показаны последние ~{approx_kb} КБ лога ...]\n{tail}")
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+
+            if text.trim().is_empty() {
+                return Ok(format_empty_log_notice(
+                    log_path,
+                    "Файл диагностического лога пока пуст.",
+                ));
+            }
+
+            Ok(text)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn current_local_timestamp_for_filename() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+    let mut st = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: `st` — инициализированная структура `SYSTEMTIME`, передаваемая по валидному мутабельному указателю.
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+#[cfg(not(windows))]
+fn current_local_timestamp_for_filename() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("unix-{secs}")
+}
+
+/// Экспортирует текущий `obnovshik.log` в системную папку «Загрузки» как `.txt`,
+/// добавляя в конец версию приложения и (при наличии) текст ошибки фронтенда.
+pub fn export_log_to_downloads(frontend_error: Option<String>) -> Result<ExportedLogFile, String> {
+    let downloads_dir = resolve_downloads_dir()?;
+    let log_path = log_file_path();
+
+    let snapshot = {
+        let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        read_tail_bytes(&log_path, MAX_EXPORT_LOG_BYTES)?
+    };
+
+    let timestamp = current_local_timestamp_for_filename();
+    let exported = export_log_snapshot_to_dir(
+        snapshot.as_ref(),
+        &log_path,
+        &downloads_dir,
+        &timestamp,
+        frontend_error.as_deref(),
+    )?;
+
+    log_line(&format!(
+        "Диагностический лог сохранён в Загрузки: {}",
+        exported.file_path
+    ));
+
+    Ok(exported)
+}
+
+fn open_unique_export_file(
+    downloads_dir: &Path,
+    timestamp: &str,
+) -> Result<(String, PathBuf, std::fs::File), String> {
+    if !downloads_dir.exists() {
+        std::fs::create_dir_all(downloads_dir).map_err(|err| {
+            format!(
+                "Не удалось создать папку для экспорта ({}): {err}",
+                downloads_dir.display()
+            )
+        })?;
+    }
+
+    for suffix in 0usize..100 {
+        let file_name = if suffix == 0 {
+            format!("obnovshik-log-{timestamp}.txt")
+        } else {
+            format!("obnovshik-log-{timestamp}-{suffix}.txt")
+        };
+        let candidate = downloads_dir.join(&file_name);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((file_name, candidate, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Не удалось создать файл лога {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "Не удалось подобрать уникальное имя файла для лога в {}",
+        downloads_dir.display()
+    ))
+}
+
+fn export_log_snapshot_to_dir(
+    snapshot: Option<&(Vec<u8>, bool)>,
+    log_path: &Path,
+    downloads_dir: &Path,
+    timestamp: &str,
+    frontend_error: Option<&str>,
+) -> Result<ExportedLogFile, String> {
+    let (file_name, candidate_path, mut out_file) =
+        open_unique_export_file(downloads_dir, timestamp)?;
+
+    let write_res: std::io::Result<()> = (|| {
+        let ended_with_newline = match snapshot {
+            Some((bytes, truncated)) if !bytes.is_empty() => {
+                if *truncated {
+                    let approx_kb = MAX_EXPORT_LOG_BYTES / 1024;
+                    writeln!(out_file, "[... показаны последние ~{approx_kb} КБ лога ...]")?;
+                    let body = decode_log_tail_utf8(bytes);
+                    out_file.write_all(body.as_bytes())?;
+                    body.ends_with('\n')
+                } else {
+                    out_file.write_all(bytes)?;
+                    bytes.ends_with(b"\n")
+                }
+            }
+            _ => {
+                writeln!(
+                    out_file,
+                    "--- Файл диагностического лога ({LOG_FILE_NAME}) пока отсутствует или пуст ---"
+                )?;
+                true
+            }
+        };
+
+        if !ended_with_newline {
+            writeln!(out_file)?;
+        }
+
+        writeln!(out_file)?;
+        writeln!(out_file, "--- Диагностическая информация (Обновщик) ---")?;
+        writeln!(
+            out_file,
+            "Версия приложения: Обновщик v{}",
+            env!("CARGO_PKG_VERSION")
+        )?;
+        writeln!(out_file, "Исполняемый файл: {}", current_exe_display())?;
+        writeln!(
+            out_file,
+            "Каталог данных: {}",
+            log_path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| app_data_dir().display().to_string())
+        )?;
+
+        if let Some(err_text) = frontend_error.map(str::trim).filter(|s| !s.is_empty()) {
+            writeln!(out_file, "Ошибка интерфейса (Frontend): {err_text}")?;
+        }
+
+        out_file.flush()
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&candidate_path);
+        return Err(format!(
+            "Не удалось записать экспортированный лог {}: {err}",
+            candidate_path.display()
+        ));
+    }
+
+    Ok(ExportedLogFile {
+        file_name,
+        file_path: candidate_path.display().to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(prefix: &str) -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "obnovshik-logger-test-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_downloads_state_only_when_missing() {
+        let root = TempTestDir::new("migrate-copy");
+        let legacy_dir = root.0.join("Обновщик");
+        let new_dir = root.0.join("Obnovshik");
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+
+        let legacy_state = legacy_dir.join(DOWNLOADS_STATE_FILE);
+        let payload = r#"{"rufus":{"version":"4.6","file_path":"C:\\Downloads\\rufus.exe"}}"#;
+        std::fs::write(&legacy_state, payload).expect("write legacy downloads_state");
+
+        let migrated =
+            migrate_downloads_state_between_dirs(&legacy_dir, &new_dir).expect("migrate succeeds");
+        assert!(migrated);
+
+        let new_state = new_dir.join(DOWNLOADS_STATE_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&new_state).expect("read migrated file"),
+            payload
+        );
+        assert!(legacy_state.exists(), "legacy copy must remain as backup");
+        assert!(!new_dir
+            .join(format!("{DOWNLOADS_STATE_FILE}.migrate.tmp"))
+            .exists());
+    }
+
+    #[test]
+    fn does_not_overwrite_existing_downloads_state_on_migration() {
+        let root = TempTestDir::new("migrate-no-overwrite");
+        let legacy_dir = root.0.join("Обновщик");
+        let new_dir = root.0.join("Obnovshik");
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        std::fs::create_dir_all(&new_dir).expect("create new dir");
+
+        std::fs::write(legacy_dir.join(DOWNLOADS_STATE_FILE), r#"{"old":1}"#)
+            .expect("write legacy state");
+        std::fs::write(new_dir.join(DOWNLOADS_STATE_FILE), r#"{"new":2}"#)
+            .expect("write new state");
+
+        let migrated =
+            migrate_downloads_state_between_dirs(&legacy_dir, &new_dir).expect("migrate skipped");
+        assert!(!migrated);
+        assert_eq!(
+            std::fs::read_to_string(new_dir.join(DOWNLOADS_STATE_FILE)).expect("read new state"),
+            r#"{"new":2}"#
+        );
+    }
+
+    #[test]
+    fn skips_migration_when_legacy_downloads_state_absent() {
+        let root = TempTestDir::new("migrate-missing");
+        let legacy_dir = root.0.join("Обновщик");
+        let new_dir = root.0.join("Obnovshik");
+
+        let migrated =
+            migrate_downloads_state_between_dirs(&legacy_dir, &new_dir).expect("no-op succeeds");
+        assert!(!migrated);
+        assert!(!new_dir.exists());
+    }
+
+    #[test]
+    fn migration_returns_error_instead_of_panicking_when_target_is_file() {
+        let root = TempTestDir::new("migrate-error");
+        let legacy_dir = root.0.join("Обновщик");
+        let blocked_new_dir = root.0.join("Obnovshik");
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        std::fs::write(legacy_dir.join(DOWNLOADS_STATE_FILE), "{}").expect("write legacy");
+        std::fs::write(&blocked_new_dir, "blocking-file").expect("create blocking file");
+
+        let result = migrate_downloads_state_between_dirs(&legacy_dir, &blocked_new_dir);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn reads_missing_and_empty_log_with_version_notice() {
+        let root = TempTestDir::new("read-empty");
+        let missing_path = root.0.join(LOG_FILE_NAME);
+
+        let missing_text =
+            read_app_log_from_path(&missing_path, MAX_READ_LOG_BYTES).expect("read missing");
+        assert!(missing_text.contains(env!("CARGO_PKG_VERSION")));
+        assert!(missing_text.contains("отсутствует"));
+
+        std::fs::write(&missing_path, "").expect("write empty file");
+        let empty_text =
+            read_app_log_from_path(&missing_path, MAX_READ_LOG_BYTES).expect("read empty");
+        assert!(empty_text.contains(env!("CARGO_PKG_VERSION")));
+        assert!(empty_text.contains("пуст"));
+    }
+
+    #[test]
+    fn reads_small_log_in_full_and_truncates_large_utf8_log_to_tail() {
+        let root = TempTestDir::new("read-tail");
+        let log_path = root.0.join(LOG_FILE_NAME);
+
+        let small = "=== Запуск Обновщик ===\n[+10мс] Первая запись\n";
+        std::fs::write(&log_path, small).expect("write small log");
+        let read_small =
+            read_app_log_from_path(&log_path, MAX_READ_LOG_BYTES).expect("read small");
+        assert_eq!(read_small, small);
+
+        // Формируем файл > 220 КБ с многобайтовыми кириллическими строками.
+        let mut big = String::with_capacity(230 * 1024);
+        big.push_str("=== Старая строка самого начала ===\n");
+        for idx in 0..4500 {
+            big.push_str(&format!(
+                "[+{idx}мс] Проверка кириллицы на границе буфера: обновление пакета №{idx}\n"
+            ));
+        }
+        big.push_str("[+999999мс] ФИНАЛЬНАЯ СТРОКА ХВОСТА\n");
+        std::fs::write(&log_path, &big).expect("write big log");
+
+        let tail = read_app_log_from_path(&log_path, MAX_READ_LOG_BYTES).expect("read tail");
+        assert!(tail.starts_with("[... показаны последние ~200 КБ лога ...]"));
+        assert!(tail.contains("[+999999мс] ФИНАЛЬНАЯ СТРОКА ХВОСТА"));
+        assert!(!tail.contains("=== Старая строка самого начала ==="));
+        assert!(!tail.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn exports_log_with_optional_frontend_error_and_unique_names() {
+        let root = TempTestDir::new("export-log");
+        let data_dir = root.0.join("Obnovshik");
+        let downloads_dir = root.0.join("Downloads");
+        let log_path = data_dir.join(LOG_FILE_NAME);
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+
+        let log_body = "=== Запуск Обновщик ===\n[+12мс] Сканирование завершено";
+        std::fs::write(&log_path, log_body).expect("write log");
+        let snapshot = read_tail_bytes(&log_path, MAX_EXPORT_LOG_BYTES)
+            .expect("read snapshot")
+            .expect("snapshot present");
+
+        let first = export_log_snapshot_to_dir(
+            Some(&snapshot),
+            &log_path,
+            &downloads_dir,
+            "2026-12-06_22-40-00",
+            Some("Таймаут 15 сек на фронтенде"),
+        )
+        .expect("export with frontend error");
+
+        assert_eq!(first.file_name, "obnovshik-log-2026-12-06_22-40-00.txt");
+        let first_content =
+            std::fs::read_to_string(&first.file_path).expect("read exported first file");
+        assert!(first_content.contains("[+12мс] Сканирование завершено"));
+        assert!(first_content.contains(&format!("Версия приложения: Обновщик v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(first_content.contains("Ошибка интерфейса (Frontend): Таймаут 15 сек на фронтенде"));
+
+        // Повторный экспорт в ту же секунду без ошибки интерфейса и без исходного лога.
+        let second = export_log_snapshot_to_dir(
+            None,
+            &log_path,
+            &downloads_dir,
+            "2026-12-06_22-40-00",
+            None,
+        )
+        .expect("export second without collision");
+
+        assert_eq!(second.file_name, "obnovshik-log-2026-12-06_22-40-00-1.txt");
+        let second_content =
+            std::fs::read_to_string(&second.file_path).expect("read exported second file");
+        assert!(second_content.contains("отсутствует или пуст"));
+        assert!(second_content.contains(&format!("Версия приложения: Обновщик v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(!second_content.contains("Ошибка интерфейса"));
+    }
+}
