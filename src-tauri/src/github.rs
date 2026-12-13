@@ -1,8 +1,10 @@
 use crate::config::{is_allowed_https_url, matches_asset_mask};
+use crate::version::normalize_version;
 use reqwest::header::LOCATION;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,6 +39,65 @@ pub struct InstallProgressEvent {
     pub total_bytes: Option<u64>,
     pub percent: Option<f64>,
     pub message: Option<String>,
+    pub fallback_tag: Option<String>,
+    pub fallback_version: Option<String>,
+}
+
+/// Ошибка загрузки ассета или метаданных с различением отсутствия файла в релизе и сетевых сбоев.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetFetchError {
+    NotFound(String),
+    Other(String),
+}
+
+impl AssetFetchError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::NotFound(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+/// Найденный предыдущий стабильный GitHub-релиз с подходящим установщиком.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubFallbackCandidate {
+    pub tag: String,
+    pub clean_version: String,
+}
+
+/// Результат проверки применимости fallback-версии относительно установленной версии.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackDecision {
+    Offer {
+        tag: String,
+        version: String,
+        message: String,
+    },
+    NotNewer(String),
+    NoneFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FetchHttpError {
+    HttpStatus { status: u16, message: String },
+    Other(String),
+}
+
+impl FetchHttpError {
+    fn into_message(self) -> String {
+        match self {
+            Self::HttpStatus { message, .. } | Self::Other(message) => message,
+        }
+    }
+
+    fn into_asset_fetch_error(self) -> AssetFetchError {
+        match self {
+            Self::HttpStatus { status: 404, message } => AssetFetchError::NotFound(message),
+            Self::HttpStatus { message, .. } | Self::Other(message) => {
+                AssetFetchError::Other(message)
+            }
+        }
+    }
 }
 
 /// Политика проверки HTTPS-адресов и редиректов для источника загрузки.
@@ -204,33 +265,42 @@ pub fn extract_tag_from_location(location: &str, repo: &str) -> Result<String, S
 
 /// Загружает `releases/expanded_assets/{tag}`, находит файл по `installer_mask` и `installer_exclude`
 /// и проверяет, что URL ведет на `https://github.com`.
-pub async fn fetch_installer_url(
+pub async fn fetch_installer_url_checked(
     client: &Client,
     repo: &str,
     tag: &str,
     installer_mask: &str,
     installer_exclude: &[String],
     app_name: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), AssetFetchError> {
     let assets_url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
-    let response = send_get_checked(
+    let response = send_get_checked_raw(
         client,
         &assets_url,
         &RedirectPolicy::GithubOnly,
         &format!("при получении списка файлов релиза {tag} ({repo})"),
         false,
         Some(METADATA_TIMEOUT),
+        &[],
     )
-    .await?;
+    .await
+    .map_err(FetchHttpError::into_asset_fetch_error)?;
 
     let html = tokio::time::timeout(METADATA_TIMEOUT, response.text())
         .await
         .map_err(|_| {
-            format!("Превышено время чтения списка файлов релиза {tag} для «{app_name}»")
+            AssetFetchError::Other(format!(
+                "Превышено время чтения списка файлов релиза {tag} для «{app_name}»"
+            ))
         })?
-        .map_err(|err| format!("Не удалось прочитать список файлов релиза {tag}: {err}"))?;
+        .map_err(|err| {
+            AssetFetchError::Other(format!(
+                "Не удалось прочитать список файлов релиза {tag}: {err}"
+            ))
+        })?;
 
     extract_installer_url_from_html(&html, installer_mask, installer_exclude, app_name, tag)
+        .map_err(AssetFetchError::NotFound)
 }
 
 /// Извлекает из HTML `expanded_assets` ссылку на ассет по маске и проверяет домен GitHub.
@@ -287,6 +357,361 @@ pub fn extract_installer_url_from_html(
     ))
 }
 
+/// Загружает описание релиза (Markdown `body` и `html_url`) через GitHub REST API
+/// лениво по запросу для указанного тега (или `/releases/latest`, если тег не задан).
+pub async fn fetch_github_release_notes(
+    client: &Client,
+    repo: &str,
+    known_tag: Option<&str>,
+    app_name: &str,
+) -> Result<(String, String, String), String> {
+    let clean_tag = known_tag.map(str::trim).filter(|t| !t.is_empty());
+    let api_headers = [
+        ("Accept", "application/vnd.github+json"),
+        ("X-GitHub-Api-Version", "2022-11-28"),
+    ];
+
+    let (response, used_tag) = if let Some(tag) = clean_tag {
+        let encoded_tag = encode_url_path_segment(tag);
+        let tag_url = format!("https://api.github.com/repos/{repo}/releases/tags/{encoded_tag}");
+        let ctx = format!("при загрузке описания релиза {tag} для «{app_name}»");
+        match send_get_checked_with_headers(
+            client,
+            &tag_url,
+            &RedirectPolicy::GithubOnly,
+            &ctx,
+            false,
+            Some(METADATA_TIMEOUT),
+            &api_headers,
+        )
+        .await
+        {
+            Ok(resp) => (resp, tag.to_string()),
+            Err(err) if err.contains("HTTP 404") => {
+                let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+                let resp = send_get_checked_with_headers(
+                    client,
+                    &latest_url,
+                    &RedirectPolicy::GithubOnly,
+                    &format!("при загрузке описания последнего релиза «{app_name}»"),
+                    false,
+                    Some(METADATA_TIMEOUT),
+                    &api_headers,
+                )
+                .await
+                .map_err(|e| map_github_api_error(e, app_name))?;
+                (resp, tag.to_string())
+            }
+            Err(err) => return Err(map_github_api_error(err, app_name)),
+        }
+    } else {
+        let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let resp = send_get_checked_with_headers(
+            client,
+            &latest_url,
+            &RedirectPolicy::GithubOnly,
+            &format!("при загрузке описания последнего релиза «{app_name}»"),
+            false,
+            Some(METADATA_TIMEOUT),
+            &api_headers,
+        )
+        .await
+        .map_err(|e| map_github_api_error(e, app_name))?;
+        (resp, String::new())
+    };
+
+    let raw_json = tokio::time::timeout(METADATA_TIMEOUT, response.text())
+        .await
+        .map_err(|_| {
+            format!("Превышено время чтения описания релиза для «{app_name}»")
+        })?
+        .map_err(|err| format!("Не удалось прочитать ответ GitHub API для «{app_name}»: {err}"))?;
+
+    parse_github_release_notes_json(&raw_json, repo, &used_tag, app_name)
+}
+
+fn map_github_api_error(err: String, app_name: &str) -> String {
+    if err.contains("HTTP 403") || err.contains("HTTP 429") {
+        format!(
+            "Превышен лимит запросов GitHub API для «{app_name}». Вы можете открыть описание релиза в браузере."
+        )
+    } else {
+        err
+    }
+}
+
+pub fn encode_url_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let ch = *byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | '~') {
+            out.push(ch);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+pub fn parse_github_release_notes_json(
+    raw_json: &str,
+    repo: &str,
+    fallback_tag: &str,
+    app_name: &str,
+) -> Result<(String, String, String), String> {
+    let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|err| {
+        format!("Некорректный JSON описания релиза от GitHub для «{app_name}»: {err}")
+    })?;
+
+    let resolved_tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_tag)
+        .to_string();
+
+    let body = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let fallback_url = if resolved_tag.is_empty() {
+        format!("https://github.com/{repo}/releases")
+    } else {
+        format!(
+            "https://github.com/{repo}/releases/tag/{}",
+            encode_url_path_segment(&resolved_tag)
+        )
+    };
+
+    let html_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|raw| {
+            Url::parse(raw)
+                .ok()
+                .is_some_and(|parsed| is_official_github_url(&parsed, false))
+        })
+        .map(str::to_string)
+        .unwrap_or(fallback_url);
+
+    Ok((resolved_tag, body, html_url))
+}
+
+/// Запрашивает последние 10 релизов через GitHub API и ищет первый предыдущий стабильный релиз
+/// (без `draft`/`prerelease`), содержащий файл по `installer_mask`/`installer_exclude`.
+pub async fn resolve_github_fallback_release(
+    client: &Client,
+    repo: &str,
+    installer_mask: &str,
+    installer_exclude: &[String],
+    failed_tag: &str,
+    app_name: &str,
+    installed_version: Option<&str>,
+) -> Result<FallbackDecision, String> {
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let api_headers = [
+        ("Accept", "application/vnd.github+json"),
+        ("X-GitHub-Api-Version", "2022-11-28"),
+    ];
+
+    let response = send_get_checked_with_headers(
+        client,
+        &api_url,
+        &RedirectPolicy::GithubOnly,
+        &format!("при поиске предыдущей стабильной версии для «{app_name}»"),
+        false,
+        Some(METADATA_TIMEOUT),
+        &api_headers,
+    )
+    .await?;
+
+    let raw_json = tokio::time::timeout(METADATA_TIMEOUT, response.text())
+        .await
+        .map_err(|_| {
+            format!("Превышено время чтения списка релизов GitHub API для «{app_name}»")
+        })?
+        .map_err(|err| format!("Не удалось прочитать список релизов GitHub API: {err}"))?;
+
+    let Some(candidate) = find_fallback_release_from_json(
+        &raw_json,
+        failed_tag,
+        installer_mask,
+        installer_exclude,
+    )?
+    else {
+        return Ok(FallbackDecision::NoneFound);
+    };
+
+    Ok(evaluate_fallback_candidate(
+        &candidate,
+        failed_tag,
+        installer_mask,
+        app_name,
+        installed_version,
+    ))
+}
+
+/// Выбирает первый стабильный релиз из JSON-массива GitHub API (исключая `draft`, `prerelease`
+/// и провалившийся тег), содержащий файл установщика под заданную маску.
+pub fn find_fallback_release_from_json(
+    raw_json: &str,
+    failed_tag: &str,
+    installer_mask: &str,
+    installer_exclude: &[String],
+) -> Result<Option<GithubFallbackCandidate>, String> {
+    let releases: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|err| format!("Некорректный JSON списка релизов GitHub API: {err}"))?;
+
+    let Some(list) = releases.as_array() else {
+        return Err("Ответ GitHub API /releases не является массивом".to_string());
+    };
+
+    for entry in list {
+        if entry.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        if entry
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+
+        let Some(tag_name) = entry
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        if is_same_release_tag(tag_name, failed_tag) {
+            continue;
+        }
+
+        let Some(assets) = entry.get("assets").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        let has_matching_asset = assets.iter().any(|asset| {
+            let Some(dl_url) = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+            else {
+                return false;
+            };
+            let Ok(parsed_url) = Url::parse(dl_url) else {
+                return false;
+            };
+            if !is_official_github_url(&parsed_url, false) {
+                return false;
+            }
+
+            let asset_name = asset
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    parsed_url
+                        .path_segments()
+                        .and_then(|mut s| s.next_back())
+                        .filter(|s| !s.is_empty())
+                });
+
+            asset_name
+                .is_some_and(|name| matches_asset_mask(installer_mask, installer_exclude, name))
+        });
+
+        if has_matching_asset {
+            let clean_version = normalize_version(tag_name)
+                .map(|v| v.clean)
+                .unwrap_or_else(|_| tag_name.to_string());
+            return Ok(Some(GithubFallbackCandidate {
+                tag: tag_name.to_string(),
+                clean_version,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+fn is_same_release_tag(a: &str, b: &str) -> bool {
+    let ca = a.trim();
+    let cb = b.trim();
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    if ca.eq_ignore_ascii_case(cb) {
+        return true;
+    }
+    match (normalize_version(ca), normalize_version(cb)) {
+        (Ok(va), Ok(vb)) => va == vb,
+        _ => false,
+    }
+}
+
+/// Проверяет, новее ли найденная предыдущая версия уже установленной в системе.
+pub fn evaluate_fallback_candidate(
+    candidate: &GithubFallbackCandidate,
+    failed_tag: &str,
+    installer_mask: &str,
+    app_name: &str,
+    installed_version: Option<&str>,
+) -> FallbackDecision {
+    let clean_installed = installed_version
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+
+    let Some(installed_raw) = clean_installed else {
+        return FallbackDecision::Offer {
+            tag: candidate.tag.clone(),
+            version: candidate.clean_version.clone(),
+            message: format!(
+                "В релизе {failed_tag} для «{app_name}» пока нет файла по маске \"{installer_mask}\"."
+            ),
+        };
+    };
+
+    let Ok(installed_norm) = normalize_version(installed_raw) else {
+        return FallbackDecision::NotNewer(format!(
+            "В релизе {failed_tag} для «{app_name}» файл по маске \"{installer_mask}\" не найден, а установленную версию ({installed_raw}) не удалось сравнить с предыдущим релизом ({}).",
+            candidate.clean_version
+        ));
+    };
+
+    let Ok(candidate_norm) = normalize_version(&candidate.tag) else {
+        return FallbackDecision::NoneFound;
+    };
+
+    match candidate_norm.cmp(&installed_norm) {
+        Ordering::Greater => FallbackDecision::Offer {
+            tag: candidate.tag.clone(),
+            version: candidate_norm.clean,
+            message: format!(
+                "В релизе {failed_tag} для «{app_name}» пока нет файла по маске \"{installer_mask}\"."
+            ),
+        },
+        Ordering::Equal => FallbackDecision::NotNewer(format!(
+            "В релизе {failed_tag} файл для Windows ещё не опубликован, а предыдущая доступная версия ({}) уже установлена.",
+            candidate_norm.clean
+        )),
+        Ordering::Less => FallbackDecision::NotNewer(format!(
+            "В релизе {failed_tag} файл для Windows ещё не опубликован, а предыдущая доступная версия ({}) старее установленной ({}).",
+            candidate_norm.clean, installed_norm.clean
+        )),
+    }
+}
+
 /// Загружает текстовый ответ по HTTPS с проверкой редиректов и таймаутом.
 pub async fn fetch_text_checked(
     client: &Client,
@@ -312,8 +737,9 @@ pub async fn fetch_text_checked(
 }
 
 /// Скачивает файл потоково по указанному пути `target_path` с проверкой редиректов,
-/// таймаутом каждого чанка 20 с, необязательной проверкой SHA-256 и троттлингом прогресса 100 мс.
-pub async fn download_to_path_streaming(
+/// таймаутом каждого чанка 20 с, необязательной проверкой SHA-256 и троттлингом прогресса 100 мс,
+/// различая 404-ошибку ассета и прочие ошибки.
+pub async fn download_to_path_streaming_checked(
     client: &Client,
     url: &str,
     policy: &RedirectPolicy,
@@ -322,7 +748,7 @@ pub async fn download_to_path_streaming(
     expected_sha256: Option<&str>,
     suggest_vpn_on_timeout: bool,
     app_handle: &AppHandle,
-) -> Result<TempFileGuard, String> {
+) -> Result<TempFileGuard, AssetFetchError> {
     let guard = TempFileGuard::new(target_path);
 
     emit_progress(
@@ -334,23 +760,29 @@ pub async fn download_to_path_streaming(
             total_bytes: None,
             percent: Some(0.0),
             message: None,
+            fallback_tag: None,
+            fallback_version: None,
         },
     );
 
-    let mut response = send_get_checked(
+    let mut response = send_get_checked_raw(
         client,
         url,
         policy,
         "при скачивании файла",
         suggest_vpn_on_timeout,
         None,
+        &[],
     )
-    .await?;
+    .await
+    .map_err(FetchHttpError::into_asset_fetch_error)?;
 
     let total_bytes = response.content_length();
     let mut file = tokio::fs::File::create(&guard.path)
         .await
-        .map_err(|err| format!("Не удалось создать временный файл загрузки: {err}"))?;
+        .map_err(|err| {
+            AssetFetchError::Other(format!("Не удалось создать временный файл загрузки: {err}"))
+        })?;
 
     let mut hasher = expected_sha256.map(|_| Sha256::new());
     let mut downloaded_bytes: u64 = 0;
@@ -360,11 +792,19 @@ pub async fn download_to_path_streaming(
         let chunk_res = tokio::time::timeout(CHUNK_READ_TIMEOUT, response.chunk())
             .await
             .map_err(|_| {
-                timeout_error_message("во время скачивания файла", suggest_vpn_on_timeout)
+                AssetFetchError::Other(timeout_error_message(
+                    "во время скачивания файла",
+                    suggest_vpn_on_timeout,
+                ))
             })?;
 
-        let Some(chunk) = chunk_res
-            .map_err(|err| format_reqwest_error("во время скачивания файла", &err, suggest_vpn_on_timeout))?
+        let Some(chunk) = chunk_res.map_err(|err| {
+            AssetFetchError::Other(format_reqwest_error(
+                "во время скачивания файла",
+                &err,
+                suggest_vpn_on_timeout,
+            ))
+        })?
         else {
             break;
         };
@@ -375,7 +815,7 @@ pub async fn download_to_path_streaming(
 
         file.write_all(&chunk)
             .await
-            .map_err(|err| format!("Ошибка записи скачанного файла: {err}"))?;
+            .map_err(|err| AssetFetchError::Other(format!("Ошибка записи скачанного файла: {err}")))?;
         downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
 
         if last_emit.elapsed() >= PROGRESS_THROTTLE {
@@ -388,24 +828,26 @@ pub async fn download_to_path_streaming(
                     total_bytes,
                     percent: compute_percent(downloaded_bytes, total_bytes),
                     message: None,
+                    fallback_tag: None,
+                    fallback_version: None,
                 },
             );
             last_emit = Instant::now();
         }
     }
 
-    file.flush()
-        .await
-        .map_err(|err| format!("Не удалось завершить запись скачанного файла: {err}"))?;
+    file.flush().await.map_err(|err| {
+        AssetFetchError::Other(format!("Не удалось завершить запись скачанного файла: {err}"))
+    })?;
 
     if let (Some(expected), Some(digest)) = (expected_sha256, hasher) {
         let actual = encode_lower_hex(&digest.finalize());
         if !actual.eq_ignore_ascii_case(expected.trim()) {
-            return Err(format!(
+            return Err(AssetFetchError::Other(format!(
                 "Контрольная сумма SHA-256 скачанного файла не совпадает с официальной (ожидалось {}, получено {})",
                 expected.trim(),
                 actual
-            ));
+            )));
         }
     }
 
@@ -418,6 +860,8 @@ pub async fn download_to_path_streaming(
             total_bytes: total_bytes.or(Some(downloaded_bytes)),
             percent: Some(100.0),
             message: None,
+            fallback_tag: None,
+            fallback_version: None,
         },
     );
 
@@ -457,49 +901,102 @@ async fn send_get_checked(
     suggest_vpn_on_timeout: bool,
     request_timeout: Option<Duration>,
 ) -> Result<Response, String> {
+    send_get_checked_with_headers(
+        client,
+        url,
+        policy,
+        context,
+        suggest_vpn_on_timeout,
+        request_timeout,
+        &[],
+    )
+    .await
+}
+
+async fn send_get_checked_with_headers(
+    client: &Client,
+    url: &str,
+    policy: &RedirectPolicy,
+    context: &str,
+    suggest_vpn_on_timeout: bool,
+    request_timeout: Option<Duration>,
+    extra_headers: &[(&str, &str)],
+) -> Result<Response, String> {
+    send_get_checked_raw(
+        client,
+        url,
+        policy,
+        context,
+        suggest_vpn_on_timeout,
+        request_timeout,
+        extra_headers,
+    )
+    .await
+    .map_err(FetchHttpError::into_message)
+}
+
+async fn send_get_checked_raw(
+    client: &Client,
+    url: &str,
+    policy: &RedirectPolicy,
+    context: &str,
+    suggest_vpn_on_timeout: bool,
+    request_timeout: Option<Duration>,
+    extra_headers: &[(&str, &str)],
+) -> Result<Response, FetchHttpError> {
     let mut current = Url::parse(url)
-        .map_err(|err| format!("Некорректный URL {context}: {err}"))?;
-    validate_url_for_hop(&current, policy, true)?;
+        .map_err(|err| FetchHttpError::Other(format!("Некорректный URL {context}: {err}")))?;
+    validate_url_for_hop(&current, policy, true).map_err(FetchHttpError::Other)?;
 
     for _ in 0..=MAX_DOWNLOAD_REDIRECTS {
         let mut builder = client.get(current.clone());
+        for (name, value) in extra_headers {
+            builder = builder.header(*name, *value);
+        }
         if let Some(timeout) = request_timeout {
             builder = builder.timeout(timeout);
         }
 
-        let response = builder
-            .send()
-            .await
-            .map_err(|err| format_reqwest_error(context, &err, suggest_vpn_on_timeout))?;
+        let response = builder.send().await.map_err(|err| {
+            FetchHttpError::Other(format_reqwest_error(context, &err, suggest_vpn_on_timeout))
+        })?;
 
         let status = response.status();
         if status.is_redirection() {
             let location = response
                 .headers()
                 .get(LOCATION)
-                .ok_or_else(|| format!("Сервер не передал заголовок Location {context}"))?
+                .ok_or_else(|| {
+                    FetchHttpError::Other(format!("Сервер не передал заголовок Location {context}"))
+                })?
                 .to_str()
-                .map_err(|_| format!("Некорректная кодировка заголовка Location {context}"))?;
+                .map_err(|_| {
+                    FetchHttpError::Other(format!(
+                        "Некорректная кодировка заголовка Location {context}"
+                    ))
+                })?;
 
-            let next = current
-                .join(location.trim())
-                .map_err(|err| format!("Некорректный URL перенаправления {context}: {err}"))?;
-            validate_url_for_hop(&next, policy, false)?;
+            let next = current.join(location.trim()).map_err(|err| {
+                FetchHttpError::Other(format!("Некорректный URL перенаправления {context}: {err}"))
+            })?;
+            validate_url_for_hop(&next, policy, false).map_err(FetchHttpError::Other)?;
             current = next;
             continue;
         }
 
         if !status.is_success() {
-            return Err(format!(
-                "Сервер вернул ошибку HTTP {} {context}",
-                status.as_u16()
-            ));
+            return Err(FetchHttpError::HttpStatus {
+                status: status.as_u16(),
+                message: format!("Сервер вернул ошибку HTTP {} {context}", status.as_u16()),
+            });
         }
 
         return Ok(response);
     }
 
-    Err(format!("Превышено число перенаправлений {context}"))
+    Err(FetchHttpError::Other(format!(
+        "Превышено число перенаправлений {context}"
+    )))
 }
 
 pub fn validate_url_for_hop(
@@ -657,6 +1154,124 @@ mod tests {
 
         let msg = timeout_error_message("во время скачивания файла", true);
         assert!(msg.contains("VPN"));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_github_release_notes_json_and_encodes_tags() -> Result<(), String> {
+        assert_eq!(encode_url_path_segment("v1.0+build 2"), "v1.0%2Bbuild%202");
+
+        let json = r###"{
+            "tag_name": "v2.5.0",
+            "html_url": "https://github.com/owner/repo/releases/tag/v2.5.0",
+            "body": "## Changes\r\n- Added changelog support\r\n"
+        }"###;
+        let (tag, body, url) = parse_github_release_notes_json(json, "owner/repo", "", "App")?;
+        assert_eq!(tag, "v2.5.0");
+        assert!(body.contains("Added changelog support"));
+        assert_eq!(url, "https://github.com/owner/repo/releases/tag/v2.5.0");
+
+        let empty_json = r#"{"tag_name": "v1.0", "html_url": "https://evil.example.com/bad", "body": null}"#;
+        let (tag2, body2, url2) = parse_github_release_notes_json(empty_json, "owner/repo", "v1.0", "App")?;
+        assert_eq!(tag2, "v1.0");
+        assert_eq!(body2, "");
+        assert_eq!(url2, "https://github.com/owner/repo/releases/tag/v1.0");
+        Ok(())
+    }
+
+    #[test]
+    fn picks_previous_stable_github_release_and_blocks_downgrade() -> Result<(), String> {
+        let releases_json = r#"[
+          {
+            "tag_name": "v7.5.4",
+            "draft": true,
+            "prerelease": false,
+            "assets": [{ "name": "tsetup-x64.7.5.4.exe", "browser_download_url": "https://github.com/telegramdesktop/tdesktop/releases/download/v7.5.4/tsetup-x64.7.5.4.exe" }]
+          },
+          {
+            "tag_name": "v7.5.3",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{ "name": "Telegram.app.tar.xz", "browser_download_url": "https://github.com/telegramdesktop/tdesktop/releases/download/v7.5.3/Telegram.app.tar.xz" }]
+          },
+          {
+            "tag_name": "v7.5.3-beta",
+            "draft": false,
+            "prerelease": true,
+            "assets": [{ "name": "tsetup-x64.7.5.3-beta.exe", "browser_download_url": "https://github.com/telegramdesktop/tdesktop/releases/download/v7.5.3-beta/tsetup-x64.7.5.3-beta.exe" }]
+          },
+          {
+            "tag_name": "v7.5.2",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              { "name": "tsetup-x64.7.5.2.exe", "browser_download_url": "https://github.com/telegramdesktop/tdesktop/releases/download/v7.5.2/tsetup-x64.7.5.2.exe" }
+            ]
+          }
+        ]"#;
+
+        let candidate = find_fallback_release_from_json(
+            releases_json,
+            "v7.5.3",
+            "tsetup-x64.*.exe",
+            &[],
+        )?
+        .expect("should pick v7.5.2");
+        assert_eq!(candidate.tag, "v7.5.2");
+        assert_eq!(candidate.clean_version, "7.5.2");
+
+        // Не установлена -> предлагаем fallback
+        let not_installed = evaluate_fallback_candidate(
+            &candidate,
+            "v7.5.3",
+            "tsetup-x64.*.exe",
+            "Telegram Desktop",
+            None,
+        );
+        assert!(matches!(
+            not_installed,
+            FallbackDecision::Offer { ref tag, ref version, .. } if tag == "v7.5.2" && version == "7.5.2"
+        ));
+
+        // Установлена 7.5.1 < 7.5.2 -> предлагаем обновление до 7.5.2
+        let older_installed = evaluate_fallback_candidate(
+            &candidate,
+            "v7.5.3",
+            "tsetup-x64.*.exe",
+            "Telegram Desktop",
+            Some("7.5.1"),
+        );
+        assert!(matches!(
+            older_installed,
+            FallbackDecision::Offer { ref tag, ref version, .. } if tag == "v7.5.2" && version == "7.5.2"
+        ));
+
+        // Установлена уже 7.5.2 -> запрещаем откат, возвращаем объяснение
+        let same_installed = evaluate_fallback_candidate(
+            &candidate,
+            "v7.5.3",
+            "tsetup-x64.*.exe",
+            "Telegram Desktop",
+            Some("7.5.2"),
+        );
+        assert!(matches!(
+            same_installed,
+            FallbackDecision::NotNewer(ref msg) if msg.contains("уже установлена") && msg.contains("7.5.2")
+        ));
+
+        // Установлена 7.5.3 > 7.5.2 -> запрещаем откат
+        let newer_installed = evaluate_fallback_candidate(
+            &candidate,
+            "v7.5.3",
+            "tsetup-x64.*.exe",
+            "Telegram Desktop",
+            Some("7.5.3"),
+        );
+        assert!(matches!(
+            newer_installed,
+            FallbackDecision::NotNewer(ref msg) if msg.contains("старее") && msg.contains("7.5.2")
+        ));
+
         Ok(())
     }
 }

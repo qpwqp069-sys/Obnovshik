@@ -23,9 +23,50 @@ import type {
   AppTaskState,
   ExportedLogFileDto,
   FilterTab,
+  InstallFailurePayload,
   InstallProgressEvent,
+  ReleaseNotesDto,
+  ReleaseNotesState,
   SuccessToastItem,
 } from "./types/app";
+
+function buildNotesVersionKey(app: AppStatusDto): string {
+  return `${app.latest_tag ?? ""}::${app.latest_version ?? ""}`;
+}
+
+interface QueuedInstallTask {
+  appId: string;
+  targetTag: string | null;
+}
+
+function extractInstallFailure(err: unknown): InstallFailurePayload {
+  if (typeof err === "string") {
+    return {
+      message: err,
+      fallback_tag: null,
+      fallback_version: null,
+    };
+  }
+  if (err && typeof err === "object") {
+    const candidate = err as Partial<InstallFailurePayload>;
+    if (typeof candidate.message === "string" && candidate.message.trim().length > 0) {
+      return {
+        message: candidate.message,
+        fallback_tag:
+          typeof candidate.fallback_tag === "string" ? candidate.fallback_tag : null,
+        fallback_version:
+          typeof candidate.fallback_version === "string"
+            ? candidate.fallback_version
+            : null,
+      };
+    }
+  }
+  return {
+    message: "Не удалось установить обновление программы",
+    fallback_tag: null,
+    fallback_version: null,
+  };
+}
 
 interface PendingProcessPrompt {
   app: AppStatusDto;
@@ -119,8 +160,10 @@ export function App() {
   const [logContextError, setLogContextError] = useState<string | null>(null);
   const [isExportingLog, setIsExportingLog] = useState(false);
   const [logExportError, setLogExportError] = useState<string | null>(null);
+  const [expandedNotesById, setExpandedNotesById] = useState<Record<string, boolean>>({});
+  const [releaseNotesById, setReleaseNotesById] = useState<Record<string, ReleaseNotesState>>({});
 
-  const queueRef = useRef<string[]>([]);
+  const queueRef = useRef<QueuedInstallTask[]>([]);
   const queueBusyRef = useRef(false);
   const appsRef = useRef<AppStatusDto[]>([]);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -130,10 +173,16 @@ export function App() {
   const exportingLogRef = useRef(false);
   const logRequestIdRef = useRef(0);
   const isLogModalOpenRef = useRef(false);
+  const releaseNotesRef = useRef<Record<string, ReleaseNotesState>>({});
+  const notesRequestSeqRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     isLogModalOpenRef.current = isLogModalOpen;
   }, [isLogModalOpen]);
+
+  useEffect(() => {
+    releaseNotesRef.current = releaseNotesById;
+  }, [releaseNotesById]);
 
   useEffect(() => {
     appsRef.current = apps;
@@ -222,6 +271,10 @@ export function App() {
             percent: payload.percent,
             statusMessage: payload.stage === "failed" ? null : payload.message,
             errorMessage: payload.stage === "failed" ? payload.message : null,
+            fallbackTag:
+              payload.stage === "failed" ? (payload.fallback_tag ?? null) : null,
+            fallbackVersion:
+              payload.stage === "failed" ? (payload.fallback_version ?? null) : null,
           },
         };
       });
@@ -257,11 +310,12 @@ export function App() {
 
     try {
       while (queueRef.current.length > 0) {
-        const appId = queueRef.current.shift();
-        if (!appId) {
+        const queuedTask = queueRef.current.shift();
+        if (!queuedTask) {
           continue;
         }
 
+        const { appId, targetTag } = queuedTask;
         const currentApp = appsRef.current.find((item) => item.id === appId);
         if (!currentApp) {
           continue;
@@ -286,12 +340,21 @@ export function App() {
 
           const updatedApp = await invoke<AppStatusDto>("install_or_update_app", {
             appId,
-            knownTag: currentApp.latest_tag,
+            knownTag: targetTag ? null : currentApp.latest_tag,
+            targetTag,
           });
 
           setApps((prev) =>
             prev.map((item) => (item.id === updatedApp.id ? updatedApp : item))
           );
+          setExpandedNotesById((prev) => {
+            if (!prev[updatedApp.id]) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[updatedApp.id];
+            return next;
+          });
 
           const versionLabel =
             updatedApp.installed_version ?? updatedApp.latest_version ?? "";
@@ -308,10 +371,8 @@ export function App() {
           }
           pushToast(toastMessage);
         } catch (err) {
-          const msg =
-            typeof err === "string"
-              ? err
-              : "Не удалось установить обновление программы";
+          const failure = extractInstallFailure(err);
+          const allowFallback = targetTag === null;
           setTaskStates((prev) => ({
             ...prev,
             [appId]: {
@@ -320,7 +381,9 @@ export function App() {
               totalBytes: null,
               percent: null,
               statusMessage: null,
-              errorMessage: msg,
+              errorMessage: failure.message,
+              fallbackTag: allowFallback ? (failure.fallback_tag ?? null) : null,
+              fallbackVersion: allowFallback ? (failure.fallback_version ?? null) : null,
             },
           }));
         }
@@ -331,16 +394,16 @@ export function App() {
     }
   }, [askUserToCloseProcess, pushToast]);
 
-  const enqueueApps = useCallback(
-    (appIds: string[]) => {
-      const pendingSet = new Set(queueRef.current);
+  const enqueueInstallTasks = useCallback(
+    (tasks: QueuedInstallTask[]) => {
+      const pendingSet = new Set(queueRef.current.map((entry) => entry.appId));
       const added: string[] = [];
 
-      for (const id of appIds) {
-        if (!pendingSet.has(id)) {
-          pendingSet.add(id);
-          queueRef.current.push(id);
-          added.push(id);
+      for (const task of tasks) {
+        if (!pendingSet.has(task.appId)) {
+          pendingSet.add(task.appId);
+          queueRef.current.push(task);
+          added.push(task.appId);
         }
       }
 
@@ -363,6 +426,8 @@ export function App() {
               percent: null,
               statusMessage: null,
               errorMessage: null,
+              fallbackTag: null,
+              fallbackVersion: null,
             };
           }
         }
@@ -372,6 +437,20 @@ export function App() {
       void runQueue();
     },
     [runQueue]
+  );
+
+  const enqueueApps = useCallback(
+    (appIds: string[]) => {
+      enqueueInstallTasks(appIds.map((appId) => ({ appId, targetTag: null })));
+    },
+    [enqueueInstallTasks]
+  );
+
+  const handleInstallFallback = useCallback(
+    (appId: string, fallbackTag: string) => {
+      enqueueInstallTasks([{ appId, targetTag: fallbackTag }]);
+    },
+    [enqueueInstallTasks]
   );
 
   const handleCheckUpdates = async () => {
@@ -385,6 +464,29 @@ export function App() {
       const data = await invoke<AppStatusDto[]>("check_updates");
       setApps(data);
       setHasChecked(true);
+      setExpandedNotesById((prev) => {
+        const next: Record<string, boolean> = {};
+        for (const item of data) {
+          if (item.status === "update_available" && prev[item.id]) {
+            next[item.id] = true;
+          }
+        }
+        return next;
+      });
+      setReleaseNotesById((prev) => {
+        const next: Record<string, ReleaseNotesState> = {};
+        for (const item of data) {
+          const existing = prev[item.id];
+          if (
+            existing &&
+            item.status === "update_available" &&
+            existing.versionKey === buildNotesVersionKey(item)
+          ) {
+            next[item.id] = existing;
+          }
+        }
+        return next;
+      });
       setTaskStates((prev) => {
         const next: Record<string, AppTaskState> = {};
         for (const [id, st] of Object.entries(prev)) {
@@ -467,6 +569,8 @@ export function App() {
           percent: null,
           statusMessage: null,
           errorMessage: msg,
+          fallbackTag: null,
+          fallbackVersion: null,
         },
       }));
       if (msg.includes("не найден")) {
@@ -500,6 +604,91 @@ export function App() {
       );
     }
   }, []);
+
+  const loadReleaseNotesForApp = useCallback(
+    async (app: AppStatusDto, forceRefresh = false) => {
+      const versionKey = buildNotesVersionKey(app);
+      const existing = releaseNotesRef.current[app.id];
+      if (
+        !forceRefresh &&
+        existing &&
+        existing.versionKey === versionKey &&
+        (existing.status === "loading" || existing.status === "loaded")
+      ) {
+        return;
+      }
+
+      const nextSeq = (notesRequestSeqRef.current[app.id] ?? 0) + 1;
+      notesRequestSeqRef.current[app.id] = nextSeq;
+
+      setReleaseNotesById((prev) => ({
+        ...prev,
+        [app.id]: {
+          status: "loading",
+          versionKey,
+        },
+      }));
+
+      try {
+        const notes = await invoke<ReleaseNotesDto>("get_release_notes", {
+          appId: app.id,
+          knownTag: app.latest_tag,
+          knownVersion: app.latest_version,
+        });
+        if (notesRequestSeqRef.current[app.id] === nextSeq) {
+          setReleaseNotesById((prev) => ({
+            ...prev,
+            [app.id]: {
+              status: "loaded",
+              versionKey,
+              data: notes,
+            },
+          }));
+        }
+      } catch (err) {
+        if (notesRequestSeqRef.current[app.id] === nextSeq) {
+          const message =
+            typeof err === "string"
+              ? err
+              : err instanceof Error && err.message
+                ? err.message
+                : "Не удалось загрузить список изменений";
+          setReleaseNotesById((prev) => ({
+            ...prev,
+            [app.id]: {
+              status: "error",
+              versionKey,
+              errorMessage: message,
+            },
+          }));
+        }
+      }
+    },
+    []
+  );
+
+  const handleToggleNotes = useCallback(
+    (app: AppStatusDto) => {
+      setExpandedNotesById((prev) => {
+        const nextOpen = !prev[app.id];
+        if (nextOpen) {
+          void loadReleaseNotesForApp(app, false);
+        }
+        return {
+          ...prev,
+          [app.id]: nextOpen,
+        };
+      });
+    },
+    [loadReleaseNotesForApp]
+  );
+
+  const handleRetryNotes = useCallback(
+    (app: AppStatusDto) => {
+      void loadReleaseNotesForApp(app, true);
+    },
+    [loadReleaseNotesForApp]
+  );
 
   const handleOpenLogModal = useCallback(async (contextError?: string | null) => {
     const requestId = ++logRequestIdRef.current;
@@ -613,6 +802,8 @@ export function App() {
             percent: null,
             statusMessage: initialStatus,
             errorMessage: null,
+            fallbackTag: null,
+            fallbackVersion: null,
           },
         }));
 
@@ -624,6 +815,14 @@ export function App() {
         setApps((prev) =>
           prev.map((item) => (item.id === updatedApp.id ? updatedApp : item))
         );
+        setExpandedNotesById((prev) => {
+          if (!prev[updatedApp.id]) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[updatedApp.id];
+          return next;
+        });
         setTaskStates((prev) => {
           const next = { ...prev };
           delete next[appId];
@@ -644,6 +843,8 @@ export function App() {
             percent: null,
             statusMessage: null,
             errorMessage: msg,
+            fallbackTag: null,
+            fallbackVersion: null,
           },
         }));
       } finally {
@@ -908,21 +1109,35 @@ export function App() {
             </div>
           ) : (
             <ul className="space-y-2.5">
-              {filteredApps.map((app) => (
-                <AppCard
-                  key={app.id}
-                  app={app}
-                  task={taskStates[app.id]}
-                  isQueueBusy={isQueueRunning}
-                  isExportingLog={isExportingLog}
-                  onInstallOrUpdate={(id) => enqueueApps([id])}
-                  onUninstall={(id) => void handleUninstall(id)}
-                  onOpenInFolder={(id) => void handleOpenInFolder(id)}
-                  onOpenHomepage={(url) => void handleOpenHomepage(url)}
-                  onViewLog={(errorMsg) => void handleOpenLogModal(errorMsg)}
-                  onDownloadLog={(errorMsg) => void handleDownloadLog(errorMsg)}
-                />
-              ))}
+              {filteredApps.map((app) => {
+                const candidateNotes = releaseNotesById[app.id];
+                const matchingNotes =
+                  candidateNotes?.versionKey === buildNotesVersionKey(app)
+                    ? candidateNotes
+                    : undefined;
+                return (
+                  <AppCard
+                    key={app.id}
+                    app={app}
+                    task={taskStates[app.id]}
+                    isQueueBusy={isQueueRunning}
+                    isExportingLog={isExportingLog}
+                    isNotesOpen={Boolean(expandedNotesById[app.id])}
+                    notesState={matchingNotes}
+                    onInstallOrUpdate={(id) => enqueueApps([id])}
+                    onInstallFallback={(id, fallbackTag) =>
+                      handleInstallFallback(id, fallbackTag)
+                    }
+                    onUninstall={(id) => void handleUninstall(id)}
+                    onOpenInFolder={(id) => void handleOpenInFolder(id)}
+                    onOpenHomepage={(url) => void handleOpenHomepage(url)}
+                    onViewLog={(errorMsg) => void handleOpenLogModal(errorMsg)}
+                    onDownloadLog={(errorMsg) => void handleDownloadLog(errorMsg)}
+                    onToggleNotes={(targetApp) => handleToggleNotes(targetApp)}
+                    onRetryNotes={(targetApp) => handleRetryNotes(targetApp)}
+                  />
+                );
+              })}
             </ul>
           )}
         </div>

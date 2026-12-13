@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, SourceConfig};
 use crate::github::{
-    fetch_installer_url, fetch_latest_tag, fetch_text_checked, validate_url_for_hop, RedirectPolicy,
+    fetch_github_release_notes, fetch_installer_url_checked, fetch_latest_tag, fetch_text_checked,
+    validate_url_for_hop, AssetFetchError, RedirectPolicy,
 };
 use regex::Regex;
 use reqwest::header::LOCATION;
@@ -25,6 +26,14 @@ pub struct ResolvedDownload {
     pub policy: RedirectPolicy,
     pub expected_sha256: Option<String>,
     pub suggest_vpn_on_timeout: bool,
+    pub is_github: bool,
+}
+
+/// Ошибка определения цели скачивания (отличает отсутствие ассета в GitHub-релизе от прочих сбоев).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveDownloadError {
+    GithubAssetMissing { failed_tag: String, message: String },
+    Other(String),
 }
 
 /// Проверяет последнюю доступную версию программы из её источника (GitHub или внешний сайт).
@@ -86,24 +95,438 @@ pub async fn check_latest_version(
     }
 }
 
-/// Определяет конечную ссылку, имя файла, политику редиректов и ожидаемый SHA-256 для скачивания.
+/// Описание изменений (Release Notes) для новой версии приложения.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ReleaseNotesResult {
+    pub app_id: String,
+    pub version: String,
+    pub body_markdown: String,
+    pub release_url: String,
+    pub is_empty: bool,
+}
+
+/// Загружает описание релиза (changelog) из источника программы (GitHub API или официальный фид).
+pub async fn fetch_release_notes(
+    _head_client: &Client,
+    download_client: &Client,
+    app: &AppConfig,
+    known_tag: Option<String>,
+    known_version: Option<String>,
+) -> Result<ReleaseNotesResult, String> {
+    let clean_known_ver = known_version
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    match app.resolved_source()? {
+        SourceConfig::Github { repo, .. } => {
+            let (resolved_tag, raw_body, release_url) = fetch_github_release_notes(
+                download_client,
+                &repo,
+                known_tag.as_deref(),
+                &app.name,
+            )
+            .await?;
+
+            let body_markdown = strip_html_comments(&raw_body).trim().to_string();
+            let is_empty = body_markdown.is_empty();
+            let version = clean_known_ver
+                .or_else(|| {
+                    let t = resolved_tag.trim().to_string();
+                    if t.is_empty() { None } else { Some(t) }
+                })
+                .unwrap_or_default();
+
+            Ok(ReleaseNotesResult {
+                app_id: app.id.clone(),
+                version,
+                body_markdown,
+                release_url,
+                is_empty,
+            })
+        }
+        SourceConfig::TextFeed {
+            url,
+            version_regex,
+            version_underscore_to_dot,
+            allowed_hosts,
+            ..
+        } => {
+            let policy = RedirectPolicy::AllowedHosts(allowed_hosts);
+            let body = fetch_text_checked(
+                download_client,
+                &url,
+                &policy,
+                &format!("при загрузке списка изменений для «{}»", app.name),
+                true,
+            )
+            .await?;
+
+            let version = extract_version_from_text(
+                &body,
+                &version_regex,
+                version_underscore_to_dot,
+                &app.name,
+            )
+            .map(|(_, clean)| clean)
+            .ok()
+            .or(clean_known_ver)
+            .unwrap_or_default();
+
+            let homepage = app.resolve_homepage_url();
+            let (body_markdown, release_url) =
+                extract_external_feed_release_notes(&app.id, &url, &body, &version, &homepage);
+            let clean_body = body_markdown.trim().to_string();
+
+            Ok(ReleaseNotesResult {
+                app_id: app.id.clone(),
+                version,
+                is_empty: clean_body.is_empty(),
+                body_markdown: clean_body,
+                release_url,
+            })
+        }
+        SourceConfig::HttpRedirect { .. } => Ok(ReleaseNotesResult {
+            app_id: app.id.clone(),
+            version: clean_known_ver.unwrap_or_default(),
+            body_markdown: String::new(),
+            release_url: app.resolve_homepage_url(),
+            is_empty: true,
+        }),
+    }
+}
+
+/// Убирает HTML-комментарии (`<!-- ... -->`), которые часто добавляют генераторы релизов на GitHub.
+pub fn strip_html_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 4..];
+        if let Some(end) = after_open.find("-->") {
+            rest = &after_open[end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn extract_external_feed_release_notes(
+    app_id: &str,
+    feed_url: &str,
+    feed_body: &str,
+    version: &str,
+    homepage_url: &str,
+) -> (String, String) {
+    let url_lower = feed_url.to_ascii_lowercase();
+    if app_id == "everything" || url_lower.contains("voidtools.com/changes.txt") {
+        let notes = parse_everything_changes_txt_notes(feed_body, version);
+        let release_url = if feed_url.starts_with("https://") {
+            feed_url.to_string()
+        } else {
+            homepage_url.to_string()
+        };
+        return (notes, release_url);
+    }
+
+    if app_id == "vlc" || url_lower.contains("videolan.org/vlc/status-") {
+        let notes = parse_vlc_status_notes(feed_body, version);
+        return (notes, homepage_url.to_string());
+    }
+
+    if app_id == "wiztree" || url_lower.contains("diskanalyzer.com/download") {
+        let notes = parse_wiztree_download_notes(feed_body, feed_url);
+        let release_url = if feed_url.starts_with("https://") {
+            feed_url.to_string()
+        } else {
+            homepage_url.to_string()
+        };
+        return (notes, release_url);
+    }
+
+    (String::new(), homepage_url.to_string())
+}
+
+fn parse_everything_changes_txt_notes(feed_body: &str, target_version: &str) -> String {
+    let lines: Vec<&str> = feed_body.lines().collect();
+    let header_idx = lines
+        .iter()
+        .position(|line| is_everything_version_header(line) && !target_version.is_empty() && line.contains(target_version))
+        .or_else(|| lines.iter().position(|line| is_everything_version_header(line)));
+
+    let Some(start) = header_idx else {
+        return String::new();
+    };
+
+    let header = lines[start].trim();
+    let mut items = Vec::new();
+
+    for line in &lines[start + 1..] {
+        if is_everything_version_header(line) {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bullet = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .unwrap_or(trimmed);
+        items.push(format!("- {bullet}"));
+    }
+
+    if items.is_empty() {
+        return String::new();
+    }
+
+    format!("### {header}\n\n{}", items.join("\n"))
+}
+
+fn is_everything_version_header(line: &str) -> bool {
+    !line.is_empty()
+        && !line.starts_with([' ', '\t'])
+        && line.contains("Version ")
+}
+
+fn parse_vlc_status_notes(feed_body: &str, version: &str) -> String {
+    let lines: Vec<&str> = feed_body.lines().map(str::trim).collect();
+    if lines.len() <= 2 {
+        return String::new();
+    }
+
+    let paragraphs: Vec<&str> = lines[2..]
+        .iter()
+        .copied()
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    if paragraphs.is_empty() {
+        return String::new();
+    }
+
+    let clean_ver = version.trim();
+    if clean_ver.is_empty() {
+        paragraphs.join("\n\n")
+    } else {
+        format!("### VLC {clean_ver}\n\n{}", paragraphs.join("\n\n"))
+    }
+}
+
+fn parse_wiztree_download_notes(html: &str, base_url: &str) -> String {
+    let Some(h4_start) = html.find("<h4 class=\"log-windows\">") else {
+        return String::new();
+    };
+    let after_h4 = &html[h4_start + "<h4 class=\"log-windows\">".len()..];
+    let Some(h4_end) = after_h4.find("</h4>") else {
+        return String::new();
+    };
+    let heading_raw = &after_h4[..h4_end];
+    let heading_text = html_fragment_to_markdown(heading_raw, None)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let rest_after_h4 = &after_h4[h4_end + "</h4>".len()..];
+    let Some(ul_start) = rest_after_h4.find("<ul class=\"log-windows\">") else {
+        return String::new();
+    };
+    let after_ul = &rest_after_h4[ul_start + "<ul class=\"log-windows\">".len()..];
+    let Some(ul_end) = after_ul.find("</ul>") else {
+        return String::new();
+    };
+    let ul_body = &after_ul[..ul_end];
+    let base = Url::parse(base_url).ok();
+
+    let mut bullets = Vec::new();
+    let mut cursor = ul_body;
+    while let Some(li_start) = cursor.find("<li") {
+        let after_li_tag = &cursor[li_start..];
+        let Some(gt_idx) = after_li_tag.find('>') else {
+            break;
+        };
+        let li_content_start = &after_li_tag[gt_idx + 1..];
+        let Some(li_end) = li_content_start.find("</li>") else {
+            break;
+        };
+        let li_raw = &li_content_start[..li_end];
+        cursor = &li_content_start[li_end + "</li>".len()..];
+
+        let md_item = html_fragment_to_markdown(li_raw, base.as_ref())
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !md_item.is_empty() {
+            bullets.push(format!("- {md_item}"));
+        }
+    }
+
+    if bullets.is_empty() {
+        return String::new();
+    }
+
+    if heading_text.is_empty() {
+        bullets.join("\n")
+    } else {
+        format!("### {heading_text}\n\n{}", bullets.join("\n"))
+    }
+}
+
+fn html_fragment_to_markdown(fragment: &str, base_url: Option<&Url>) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    let mut rest = fragment;
+    let mut open_anchor_href: Option<String> = None;
+    let mut anchor_label = String::new();
+
+    while let Some(lt) = rest.find('<') {
+        let text_chunk = decode_basic_html_entities(&rest[..lt]);
+        if open_anchor_href.is_some() {
+            anchor_label.push_str(&text_chunk);
+        } else {
+            out.push_str(&text_chunk);
+        }
+
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            rest = "";
+            break;
+        };
+        let tag_inner = after_lt[..gt].trim();
+        rest = &after_lt[gt + 1..];
+
+        let tag_lower = tag_inner.to_ascii_lowercase();
+        let tag_name = tag_lower
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+
+        if tag_lower.starts_with("/a") {
+            if let Some(href_opt) = open_anchor_href.take() {
+                let label = anchor_label.trim();
+                if let Some(clean_https) = resolve_safe_markdown_link(&href_opt, base_url) {
+                    if !label.is_empty() {
+                        out.push_str(&format!("[{label}]({clean_https})"));
+                    }
+                } else {
+                    out.push_str(label);
+                }
+                anchor_label.clear();
+            }
+            continue;
+        }
+
+        if open_anchor_href.is_some() {
+            if tag_name == "br" {
+                anchor_label.push(' ');
+            }
+            continue;
+        }
+
+        match tag_name {
+            "b" | "strong" => out.push_str("**"),
+            "/b" | "/strong" => out.push_str("**"),
+            "code" => out.push('`'),
+            "/code" => out.push('`'),
+            "br" => out.push('\n'),
+            "a" => {
+                if let Some(href) = extract_href_attr(tag_inner) {
+                    open_anchor_href = Some(href);
+                    anchor_label.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let tail = decode_basic_html_entities(rest);
+    if open_anchor_href.is_some() {
+        anchor_label.push_str(&tail);
+        out.push_str(anchor_label.trim());
+    } else {
+        out.push_str(&tail);
+    }
+
+    out
+}
+
+fn extract_href_attr(tag_inner: &str) -> Option<String> {
+    let lower = tag_inner.to_ascii_lowercase();
+    let idx = lower.find("href=")?;
+    let after_eq = tag_inner.get(idx + 5..)?.trim_start();
+    if let Some(quoted) = after_eq.strip_prefix('"') {
+        quoted.split('"').next().map(str::to_string)
+    } else if let Some(quoted) = after_eq.strip_prefix('\'') {
+        quoted.split('\'').next().map(str::to_string)
+    } else {
+        after_eq.split_whitespace().next().map(str::to_string)
+    }
+}
+
+fn resolve_safe_markdown_link(raw_href: &str, base_url: Option<&Url>) -> Option<String> {
+    let clean = decode_basic_html_entities(raw_href).trim().to_string();
+    if clean.is_empty() {
+        return None;
+    }
+    let parsed = match base_url {
+        Some(base) => base.join(&clean).ok()?,
+        None => Url::parse(&clean).ok()?,
+    };
+    if parsed.scheme() == "https" {
+        Some(parsed.to_string())
+    } else {
+        None
+    }
+}
+
+fn decode_basic_html_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+/// Получает конечную ссылку для скачивания и параметры защиты (SHA-256, redirect policy).
+/// При передаче `target_tag` скачивает строго указанный тег без обращения к `/releases/latest`
+/// и без возможности запускать fallback-поиск повторно.
 pub async fn resolve_download_target(
     head_client: &Client,
     download_client: &Client,
     app: &AppConfig,
     known_tag: Option<String>,
-) -> Result<ResolvedDownload, String> {
-    match app.resolved_source()? {
+    target_tag: Option<String>,
+) -> Result<ResolvedDownload, ResolveDownloadError> {
+    let explicit_target = target_tag
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+
+    match app
+        .resolved_source()
+        .map_err(ResolveDownloadError::Other)?
+    {
         SourceConfig::Github {
             repo,
             installer_mask,
             installer_exclude,
         } => {
-            let tag = match known_tag.filter(|t| !t.trim().is_empty()) {
+            let allow_fallback = explicit_target.is_none();
+            let tag = match explicit_target {
                 Some(t) => t,
-                None => fetch_latest_tag(head_client, &repo).await?,
+                None => match known_tag.filter(|t| !t.trim().is_empty()) {
+                    Some(t) => t,
+                    None => fetch_latest_tag(head_client, &repo)
+                        .await
+                        .map_err(ResolveDownloadError::Other)?,
+                },
             };
-            let (url, filename) = fetch_installer_url(
+
+            let (url, filename) = fetch_installer_url_checked(
                 download_client,
                 &repo,
                 &tag,
@@ -111,7 +534,16 @@ pub async fn resolve_download_target(
                 &installer_exclude,
                 &app.name,
             )
-            .await?;
+            .await
+            .map_err(|err| match err {
+                AssetFetchError::NotFound(msg) if allow_fallback => {
+                    ResolveDownloadError::GithubAssetMissing {
+                        failed_tag: tag.clone(),
+                        message: msg,
+                    }
+                }
+                other => ResolveDownloadError::Other(other.into_message()),
+            })?;
 
             Ok(ResolvedDownload {
                 tag,
@@ -120,6 +552,7 @@ pub async fn resolve_download_target(
                 policy: RedirectPolicy::GithubOnly,
                 expected_sha256: None,
                 suggest_vpn_on_timeout: false,
+                is_github: true,
             })
         }
         SourceConfig::TextFeed {
@@ -142,14 +575,16 @@ pub async fn resolve_download_target(
                 &format!("при получении ссылки для «{}»", app.name),
                 true,
             )
-            .await?;
+            .await
+            .map_err(ResolveDownloadError::Other)?;
 
             let (raw_version, clean_version) = extract_version_from_text(
                 &body,
                 &version_regex,
                 version_underscore_to_dot,
                 &app.name,
-            )?;
+            )
+            .map_err(ResolveDownloadError::Other)?;
 
             let dl_url = resolve_feed_download_url(
                 &url,
@@ -160,7 +595,8 @@ pub async fn resolve_download_target(
                 &raw_version,
                 force_https,
                 &app.name,
-            )?;
+            )
+            .map_err(ResolveDownloadError::Other)?;
 
             finalize_external_download(
                 download_client,
@@ -174,6 +610,7 @@ pub async fn resolve_download_target(
                 allowed_hosts,
             )
             .await
+            .map_err(ResolveDownloadError::Other)
         }
         SourceConfig::HttpRedirect {
             url,
@@ -186,19 +623,24 @@ pub async fn resolve_download_target(
             sha256_regex,
             allowed_hosts,
         } => {
-            let location = fetch_redirect_location(head_client, &url, &allowed_hosts, &app.name).await?;
+            let location = fetch_redirect_location(head_client, &url, &allowed_hosts, &app.name)
+                .await
+                .map_err(ResolveDownloadError::Other)?;
             let (raw_version, clean_version) = extract_version_from_text(
                 &location,
                 &version_regex,
                 version_underscore_to_dot,
                 &app.name,
-            )?;
+            )
+            .map_err(ResolveDownloadError::Other)?;
 
-            let tpl = download_url_template.as_deref().ok_or_else(|| {
-                format!("Отсутствует шаблон скачивания для «{}»", app.name)
-            })?;
+            let tpl = download_url_template
+                .as_deref()
+                .ok_or_else(|| format!("Отсутствует шаблон скачивания для «{}»", app.name))
+                .map_err(ResolveDownloadError::Other)?;
             let raw_dl = apply_version_template(tpl, &clean_version, &raw_version);
-            let dl_url = normalize_https_url(None, &raw_dl, force_https, &app.name)?;
+            let dl_url = normalize_https_url(None, &raw_dl, force_https, &app.name)
+                .map_err(ResolveDownloadError::Other)?;
 
             finalize_external_download(
                 download_client,
@@ -212,6 +654,7 @@ pub async fn resolve_download_target(
                 allowed_hosts,
             )
             .await
+            .map_err(ResolveDownloadError::Other)
         }
     }
 }
@@ -263,6 +706,7 @@ async fn finalize_external_download(
         policy: dl_policy,
         expected_sha256,
         suggest_vpn_on_timeout: true,
+        is_github: false,
     })
 }
 
@@ -532,5 +976,58 @@ mod tests {
         )?;
         assert_eq!(dl.as_str(), "https://diskanalyzer.com/files/wiztree_4_34_setup.exe");
         Ok(())
+    }
+
+    #[test]
+    fn extracts_release_notes_from_external_feeds() {
+        let ev_changes = "Friday, 23 January 2026: Version 1.4.1.1032\n\tfixed a security issue.\n\timproved speed.\n\nThursday, 22 January 2026: Version 1.4.1.1031\n\told fix\n";
+        let (ev_md, ev_url) = extract_external_feed_release_notes(
+            "everything",
+            "https://www.voidtools.com/Changes.txt",
+            ev_changes,
+            "1.4.1.1032",
+            "https://www.voidtools.com/",
+        );
+        assert!(ev_md.contains("### Friday, 23 January 2026: Version 1.4.1.1032"));
+        assert!(ev_md.contains("- fixed a security issue."));
+        assert!(!ev_md.contains("old fix"));
+        assert_eq!(ev_url, "https://www.voidtools.com/Changes.txt");
+
+        let vlc_feed = "3.0.24\nhttp://get.videolan.org/vlc/3.0.24/win64/vlc-3.0.24-win64.exe\nVideoLAN presents VLC 3.0.24.\nOver 130 security fixes.\n";
+        let (vlc_md, vlc_url) = extract_external_feed_release_notes(
+            "vlc",
+            "https://update.videolan.org/vlc/status-win-x64",
+            vlc_feed,
+            "3.0.24",
+            "https://www.videolan.org/vlc/",
+        );
+        assert!(vlc_md.contains("### VLC 3.0.24"));
+        assert!(vlc_md.contains("Over 130 security fixes."));
+        assert!(!vlc_md.contains("vlc-3.0.24-win64.exe"));
+        assert_eq!(vlc_url, "https://www.videolan.org/vlc/");
+
+        let wiz_html = r#"
+          <h4 class="log-windows">WizTree 4.34 <span>(17 November 2026)</span></h4>
+          <ul class="log-windows">
+            <li><b>Faster scanning</b> &amp; export - <a href="whatsnew">details</a></li>
+            <li>CSV fix</li>
+          </ul>
+        "#;
+        let (wiz_md, wiz_url) = extract_external_feed_release_notes(
+            "wiztree",
+            "https://diskanalyzer.com/download",
+            wiz_html,
+            "4.34",
+            "https://diskanalyzer.com/",
+        );
+        assert!(wiz_md.contains("### WizTree 4.34 (17 November 2026)"));
+        assert!(wiz_md.contains("- **Faster scanning** & export - [details](https://diskanalyzer.com/whatsnew)"));
+        assert!(wiz_md.contains("- CSV fix"));
+        assert_eq!(wiz_url, "https://diskanalyzer.com/download");
+
+        assert_eq!(
+            strip_html_comments("<!-- auto notes -->\n  ").trim(),
+            ""
+        );
     }
 }

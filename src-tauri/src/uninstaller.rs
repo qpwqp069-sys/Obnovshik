@@ -68,6 +68,8 @@ pub async fn run_registry_uninstall(
             total_bytes: None,
             percent: None,
             message: Some(status_message),
+            fallback_tag: None,
+            fallback_version: None,
         },
     );
 

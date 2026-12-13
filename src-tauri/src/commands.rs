@@ -1,13 +1,16 @@
-use crate::config::{find_app_config, load_apps_config, AppConfig, InstallMode};
+use crate::config::{find_app_config, load_apps_config, AppConfig, InstallMode, SourceConfig};
 use crate::downloads_state::{
     open_app_download_in_folder, remove_downloaded_app, scan_downloaded_apps, DownloadedAppRecord,
 };
-use crate::github::{emit_progress, InstallProgressEvent, InstallStage};
-use crate::installer::{download_and_install_sequential, InstallLock};
+use crate::github::{
+    emit_progress, resolve_github_fallback_release, FallbackDecision, InstallProgressEvent,
+    InstallStage,
+};
+use crate::installer::{download_and_install_sequential, InstallLock, InstallPipelineError};
 use crate::logger::{self, ExportedLogFile};
 use crate::process::{is_process_running, terminate_process};
 use crate::registry::{scan_installed_apps_cancellable, InstalledAppInfo};
-use crate::sources::check_latest_version;
+use crate::sources::{check_latest_version, fetch_release_notes, ReleaseNotesResult};
 use crate::uninstaller::run_registry_uninstall;
 use crate::version::normalize_version;
 use reqwest::Client;
@@ -17,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 use url::Url;
 
@@ -28,6 +32,41 @@ const UNINSTALL_VERIFY_INTERVAL: Duration = Duration::from_millis(250);
 pub struct HttpClients {
     pub head: Client,
     pub download: Client,
+}
+
+/// Кэш описаний релизов (Release Notes) в памяти на время текущей сессии приложения.
+#[derive(Default)]
+pub struct ReleaseNotesCache {
+    entries: RwLock<HashMap<String, ReleaseNotesResult>>,
+}
+
+impl ReleaseNotesCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn get(&self, key: &str) -> Option<ReleaseNotesResult> {
+        let guard = self.entries.read().await;
+        guard.get(key).cloned()
+    }
+
+    pub async fn insert(&self, key: String, notes: ReleaseNotesResult) {
+        let mut guard = self.entries.write().await;
+        guard.insert(key, notes);
+    }
+}
+
+pub fn build_release_notes_cache_key(
+    app_id: &str,
+    known_tag: Option<&str>,
+    known_version: Option<&str>,
+) -> String {
+    let ver_key = known_tag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| known_version.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("latest");
+    format!("{app_id}::{ver_key}")
 }
 
 /// Состояние проверки конкретной программы.
@@ -208,30 +247,203 @@ pub async fn close_process(app_id: String) -> Result<(), String> {
     terminate_process(&app.process_name).await
 }
 
+/// Структурированная ошибка установки/обновления с необязательным fallback на предыдущий стабильный релиз.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct InstallFailureDto {
+    pub message: String,
+    pub fallback_tag: Option<String>,
+    pub fallback_version: Option<String>,
+}
+
 /// Последовательно скачивает, устанавливает/сохраняет программу и пересканирует её локальный статус.
+/// При отсутствии файла установщика в `latest` GitHub-релизе (если не задан явный `target_tag`)
+/// проверяет предыдущий стабильный релиз и при `fallback > installed` предлагает его в `Err`.
 #[tauri::command]
 pub async fn install_or_update_app(
     app_id: String,
     known_tag: Option<String>,
+    target_tag: Option<String>,
     clients: tauri::State<'_, HttpClients>,
     install_lock: tauri::State<'_, InstallLock>,
     app_handle: tauri::AppHandle,
-) -> Result<AppStatusDto, String> {
-    let app = find_app_config(&app_id)?;
+) -> Result<AppStatusDto, InstallFailureDto> {
+    let app = find_app_config(&app_id).map_err(|msg| InstallFailureDto {
+        message: msg,
+        fallback_tag: None,
+        fallback_version: None,
+    })?;
 
-    let tag = download_and_install_sequential(
+    let clean_target_tag = target_tag
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+
+    let tag = match download_and_install_sequential(
         &app,
         known_tag,
+        clean_target_tag.clone(),
         &clients.head,
         &clients.download,
         install_lock.inner(),
         &app_handle,
     )
-    .await?;
+    .await
+    {
+        Ok(installed_tag) => installed_tag,
+        Err(InstallPipelineError::Final(msg)) => {
+            emit_failed_install(&app_handle, &app.id, msg.clone(), None, None);
+            return Err(InstallFailureDto {
+                message: msg,
+                fallback_tag: None,
+                fallback_version: None,
+            });
+        }
+        Err(InstallPipelineError::GithubAssetMissing {
+            failed_tag,
+            message,
+        }) => {
+            let failure = if clean_target_tag.is_some() {
+                InstallFailureDto {
+                    message,
+                    fallback_tag: None,
+                    fallback_version: None,
+                }
+            } else {
+                build_github_fallback_failure(
+                    &app,
+                    &clients.download,
+                    &failed_tag,
+                    &message,
+                )
+                .await
+            };
+            emit_failed_install(
+                &app_handle,
+                &app.id,
+                failure.message.clone(),
+                failure.fallback_tag.clone(),
+                failure.fallback_version.clone(),
+            );
+            return Err(failure);
+        }
+    };
 
-    let snapshot = collect_local_snapshot(std::slice::from_ref(&app)).await?;
+    let snapshot = collect_local_snapshot(std::slice::from_ref(&app))
+        .await
+        .map_err(|msg| InstallFailureDto {
+            message: msg,
+            fallback_tag: None,
+            fallback_version: None,
+        })?;
     let presence = resolve_presence(&app, &snapshot);
     Ok(build_checked_dto(&app, presence, Ok((tag.clone(), tag))))
+}
+
+fn emit_failed_install(
+    app_handle: &tauri::AppHandle,
+    app_id: &str,
+    message: String,
+    fallback_tag: Option<String>,
+    fallback_version: Option<String>,
+) {
+    emit_progress(
+        app_handle,
+        InstallProgressEvent {
+            app_id: app_id.to_string(),
+            stage: InstallStage::Failed,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: None,
+            message: Some(message),
+            fallback_tag,
+            fallback_version,
+        },
+    );
+}
+
+async fn build_github_fallback_failure(
+    app: &AppConfig,
+    download_client: &Client,
+    failed_tag: &str,
+    original_message: &str,
+) -> InstallFailureDto {
+    let Ok(SourceConfig::Github {
+        repo,
+        installer_mask,
+        installer_exclude,
+    }) = app.resolved_source()
+    else {
+        return InstallFailureDto {
+            message: original_message.to_string(),
+            fallback_tag: None,
+            fallback_version: None,
+        };
+    };
+
+    let installed_version = lookup_installed_version_for_app(app).await;
+
+    match resolve_github_fallback_release(
+        download_client,
+        &repo,
+        &installer_mask,
+        &installer_exclude,
+        failed_tag,
+        &app.name,
+        installed_version.as_deref(),
+    )
+    .await
+    {
+        Ok(FallbackDecision::Offer {
+            tag,
+            version,
+            message,
+        }) => {
+            logger::log_line(&format!(
+                "Найден fallback-релиз для «{}»: {tag} ({version}) вместо {failed_tag}",
+                app.name
+            ));
+            InstallFailureDto {
+                message,
+                fallback_tag: Some(tag),
+                fallback_version: Some(version),
+            }
+        }
+        Ok(FallbackDecision::NotNewer(reason)) => {
+            logger::log_line(&format!(
+                "Fallback отклонён для «{}»: {reason}",
+                app.name
+            ));
+            InstallFailureDto {
+                message: reason,
+                fallback_tag: None,
+                fallback_version: None,
+            }
+        }
+        Ok(FallbackDecision::NoneFound) => InstallFailureDto {
+            message: original_message.to_string(),
+            fallback_tag: None,
+            fallback_version: None,
+        },
+        Err(api_err) => {
+            logger::log_line(&format!(
+                "Не удалось получить список fallback-релизов для «{}»: {api_err}",
+                app.name
+            ));
+            InstallFailureDto {
+                message: original_message.to_string(),
+                fallback_tag: None,
+                fallback_version: None,
+            }
+        }
+    }
+}
+
+async fn lookup_installed_version_for_app(app: &AppConfig) -> Option<String> {
+    let snapshot = collect_local_snapshot(std::slice::from_ref(app)).await.ok()?;
+    match resolve_presence(app, &snapshot) {
+        LocalAppPresence::Missing => None,
+        LocalAppPresence::InstalledRegistry { version, .. }
+        | LocalAppPresence::DownloadedFile { version, .. } => Some(version),
+    }
 }
 
 /// Удаляет установленную программу через реестр Windows (тихо или интерактивно)
@@ -258,6 +470,8 @@ pub async fn uninstall_app(
                     total_bytes: None,
                     percent: Some(100.0),
                     message: None,
+                    fallback_tag: None,
+                    fallback_version: None,
                 },
             );
             let snapshot = collect_local_snapshot(std::slice::from_ref(&app)).await?;
@@ -278,6 +492,8 @@ pub async fn uninstall_app(
                     total_bytes: None,
                     percent: None,
                     message: Some(err.clone()),
+                    fallback_tag: None,
+                    fallback_version: None,
                 },
             );
             Err(err.clone())
@@ -296,6 +512,8 @@ async fn execute_uninstall(app: &AppConfig, app_handle: &tauri::AppHandle) -> Re
                 total_bytes: None,
                 percent: None,
                 message: Some("Удаление…".to_string()),
+                fallback_tag: None,
+                fallback_version: None,
             },
         );
         let id = app.id.clone();
@@ -363,6 +581,46 @@ pub async fn export_log_to_downloads(
     tokio::task::spawn_blocking(move || logger::export_log_to_downloads(frontend_error))
         .await
         .map_err(|err| format!("Сбой экспорта диагностического лога: {err}"))?
+}
+
+/// Лениво загружает описание изменений (Release Notes) для новой версии программы с кэшированием на сессию.
+#[tauri::command]
+pub async fn get_release_notes(
+    app_id: String,
+    known_tag: Option<String>,
+    known_version: Option<String>,
+    clients: tauri::State<'_, HttpClients>,
+    cache: tauri::State<'_, ReleaseNotesCache>,
+) -> Result<ReleaseNotesResult, String> {
+    let primary_key =
+        build_release_notes_cache_key(&app_id, known_tag.as_deref(), known_version.as_deref());
+    if let Some(cached) = cache.get(&primary_key).await {
+        return Ok(cached);
+    }
+
+    let app = find_app_config(&app_id)?;
+    let notes = fetch_release_notes(
+        &clients.head,
+        &clients.download,
+        &app,
+        known_tag,
+        known_version,
+    )
+    .await?;
+
+    logger::log_line(&format!(
+        "Загружен список изменений для «{}» (версия: {}, пустой: {})",
+        app.name, notes.version, notes.is_empty
+    ));
+
+    cache.insert(primary_key, notes.clone()).await;
+    if !notes.version.trim().is_empty() {
+        let resolved_key =
+            build_release_notes_cache_key(&app_id, None, Some(notes.version.as_str()));
+        cache.insert(resolved_key, notes.clone()).await;
+    }
+
+    Ok(notes)
 }
 
 /// Безопасно открывает внешнюю HTTPS-ссылку в системном браузере по умолчанию (без shell-инъекций).
@@ -718,5 +976,27 @@ mod tests {
             .error_message
             .as_deref()
             .is_some_and(|m| m.contains("не указана в реестре")));
+    }
+
+    #[tokio::test]
+    async fn caches_release_notes_per_app_and_version() {
+        let cache = ReleaseNotesCache::new();
+        let key_v1 = build_release_notes_cache_key("7zip", Some("26.06"), Some("26.06"));
+        let key_v2 = build_release_notes_cache_key("7zip", Some("26.07"), Some("26.07"));
+        assert_eq!(key_v1, "7zip::26.06");
+        assert_ne!(key_v1, key_v2);
+
+        let dto = ReleaseNotesResult {
+            app_id: "7zip".to_string(),
+            version: "26.06".to_string(),
+            body_markdown: "- Improved split".to_string(),
+            release_url: "https://github.com/ip7z/7zip/releases/tag/26.06".to_string(),
+            is_empty: false,
+        };
+
+        assert!(cache.get(&key_v1).await.is_none());
+        cache.insert(key_v1.clone(), dto.clone()).await;
+        assert_eq!(cache.get(&key_v1).await, Some(dto));
+        assert!(cache.get(&key_v2).await.is_none());
     }
 }

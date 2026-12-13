@@ -43,6 +43,14 @@ export interface InstallProgressEvent {
   total_bytes: number | null;
   percent: number | null;
   message: string | null;
+  fallback_tag: string | null;
+  fallback_version: string | null;
+}
+
+export interface InstallFailurePayload {
+  message: string;
+  fallback_tag?: string | null;
+  fallback_version?: string | null;
 }
 
 export interface AppTaskState {
@@ -52,6 +60,8 @@ export interface AppTaskState {
   percent: number | null;
   statusMessage: string | null;
   errorMessage: string | null;
+  fallbackTag: string | null;
+  fallbackVersion: string | null;
 }
 
 export type FilterTab = "all" | "installed" | "updates";
@@ -65,4 +75,19 @@ export interface SuccessToastItem {
 export interface ExportedLogFileDto {
   file_name: string;
   file_path: string;
+}
+
+export interface ReleaseNotesDto {
+  app_id: string;
+  version: string;
+  body_markdown: string;
+  release_url: string;
+  is_empty: boolean;
+}
+
+export interface ReleaseNotesState {
+  status: "loading" | "loaded" | "error";
+  versionKey: string;
+  data?: ReleaseNotesDto;
+  errorMessage?: string;
 }

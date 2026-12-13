@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   ArrowUpCircle,
   CheckCircle2,
+  ChevronDown,
   CircleSlash,
   Clock,
   Download,
@@ -10,22 +11,35 @@ import {
   FileText,
   FolderOpen,
   HardDrive,
+  Loader2,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import type { AppStatusDto, AppTaskState, UpdateStatus } from "../types/app";
+import { useEffect, useId, useRef, useState } from "react";
+import type {
+  AppStatusDto,
+  AppTaskState,
+  ReleaseNotesState,
+  UpdateStatus,
+} from "../types/app";
+import { MarkdownNotes } from "./MarkdownNotes";
 
 interface AppCardProps {
   app: AppStatusDto;
   task?: AppTaskState;
   isQueueBusy: boolean;
   isExportingLog: boolean;
+  isNotesOpen: boolean;
+  notesState?: ReleaseNotesState;
   onInstallOrUpdate: (appId: string) => void;
+  onInstallFallback: (appId: string, fallbackTag: string) => void;
   onUninstall: (appId: string) => void;
   onOpenInFolder: (appId: string) => void;
   onOpenHomepage: (url: string) => void;
   onViewLog: (errorMessage: string) => void;
   onDownloadLog: (errorMessage: string) => void;
+  onToggleNotes: (app: AppStatusDto) => void;
+  onRetryNotes: (app: AppStatusDto) => void;
 }
 
 interface StatusBadgeConfig {
@@ -117,20 +131,40 @@ function formatDownloadLabel(task: AppTaskState): string {
   return `Скачивание… (${downloadedMb} МБ)`;
 }
 
+function resolveFallbackReleaseUrl(app: AppStatusDto): string {
+  const cleanHome = app.homepage_url.trim().replace(/\/+$/, "");
+  if (
+    cleanHome.startsWith("https://github.com/") &&
+    app.latest_tag &&
+    app.latest_tag.trim()
+  ) {
+    return `${cleanHome}/releases/tag/${encodeURIComponent(app.latest_tag.trim())}`;
+  }
+  return app.homepage_url;
+}
+
 export function AppCard({
   app,
   task,
   isQueueBusy,
   isExportingLog,
+  isNotesOpen,
+  notesState,
   onInstallOrUpdate,
+  onInstallFallback,
   onUninstall,
   onOpenInFolder,
   onOpenHomepage,
   onViewLog,
   onDownloadLog,
+  onToggleNotes,
+  onRetryNotes,
 }: AppCardProps) {
   const [confirmDeleteArmed, setConfirmDeleteArmed] = useState(false);
+  const [panelHidden, setPanelHidden] = useState(!isNotesOpen);
   const confirmTimerRef = useRef<number | null>(null);
+  const notesPanelRef = useRef<HTMLDivElement | null>(null);
+  const notesPanelId = useId();
 
   const clearConfirmTimer = () => {
     if (confirmTimerRef.current !== null) {
@@ -159,6 +193,49 @@ export function AppCard({
       setConfirmDeleteArmed(false);
     }
   }, [isWorking, app.status]);
+
+  const showNotesToggle = app.status === "update_available";
+  const effectiveNotesOpen = showNotesToggle && isNotesOpen;
+
+  useEffect(() => {
+    const panel = notesPanelRef.current;
+    if (effectiveNotesOpen) {
+      setPanelHidden(false);
+      return;
+    }
+    if (!panel) {
+      setPanelHidden(true);
+      return;
+    }
+
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion) {
+      setPanelHidden(true);
+      return;
+    }
+
+    const transitions =
+      typeof panel.getAnimations === "function"
+        ? panel.getAnimations().filter((anim) => anim instanceof CSSTransition)
+        : [];
+    if (transitions.length === 0) {
+      setPanelHidden(true);
+      return;
+    }
+
+    let cancelled = false;
+    void Promise.allSettled(transitions.map((t) => t.finished)).then(() => {
+      if (!cancelled) {
+        setPanelHidden(true);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveNotesOpen]);
 
   const canInstall = !isWorking && app.status === "not_installed";
   const canUpdate = !isWorking && app.status === "update_available";
@@ -213,6 +290,18 @@ export function AppCard({
       : app.status === "error"
         ? app.error_message
         : null;
+
+  const fallbackTag = task?.stage === "failed" ? task.fallbackTag : null;
+  const fallbackVersion = task?.stage === "failed" ? task.fallbackVersion : null;
+  const hasFallbackOffer = Boolean(fallbackTag && fallbackVersion);
+
+  const fallbackActionLabel = fallbackVersion
+    ? isDownloadMode
+      ? `Скачать ${fallbackVersion}`
+      : app.status === "not_installed"
+        ? `Установить ${fallbackVersion}`
+        : `Обновить до ${fallbackVersion}`
+    : "";
 
   return (
     <li className="win-card flex flex-col gap-3 rounded-lg border border-[#383838] bg-[#252525] px-4 py-3.5 transition-colors hover:bg-[#2a2a2a]">
@@ -275,9 +364,33 @@ export function AppCard({
             {app.description}
           </p>
 
-          <p className="text-xs leading-relaxed break-words text-[#cfcfcf] tabular-nums">
-            {renderVersionDetails(app)}
-          </p>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <p className="text-xs leading-relaxed break-words text-[#cfcfcf] tabular-nums">
+              {renderVersionDetails(app)}
+            </p>
+
+            {showNotesToggle && (
+              <button
+                type="button"
+                aria-expanded={effectiveNotesOpen}
+                aria-controls={notesPanelId}
+                onClick={() => onToggleNotes(app)}
+                className={`win-btn inline-flex min-h-6 cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  effectiveNotesOpen
+                    ? "border-[#2a5e78] bg-[#152d3a] text-[#60cdff]"
+                    : "border-[#3f3f3f] bg-[#2a2a2a] text-[#cfcfcf] hover:border-[#4e4e4e] hover:bg-[#323232] hover:text-[#f3f3f3]"
+                }`}
+              >
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 transition-transform duration-200 motion-reduce:transition-none ${
+                    effectiveNotesOpen ? "rotate-180" : ""
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>Что нового</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2 sm:flex-col sm:items-end">
@@ -326,6 +439,107 @@ export function AppCard({
         </div>
       </div>
 
+      {showNotesToggle && (
+        <div
+          id={notesPanelId}
+          ref={notesPanelRef}
+          data-open={effectiveNotesOpen ? "true" : "false"}
+          hidden={panelHidden}
+          className="win-disclosure"
+        >
+          <div className="border-t border-[#323232] pt-2.5">
+            <div className="rounded-md border border-[#323232] bg-[#1e1e1e] p-3">
+              {notesState?.status === "error" ? (
+                <div
+                  role="alert"
+                  className="flex flex-col gap-2 text-xs break-words text-[#ffb3ba]"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">
+                      {notesState.errorMessage ?? "Не удалось загрузить список изменений"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pl-5">
+                    <button
+                      type="button"
+                      onClick={() => onRetryNotes(app)}
+                      className="win-btn inline-flex min-h-6 cursor-pointer items-center gap-1 rounded border border-[#8a4550] bg-[#4c262d] px-2.5 py-0.5 text-[11px] font-medium text-[#ffd4d8] transition-colors hover:bg-[#5c2e37]"
+                    >
+                      <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>Повторить</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenHomepage(resolveFallbackReleaseUrl(app))}
+                      className="win-btn inline-flex min-h-6 cursor-pointer items-center gap-1 rounded border border-[#454545] bg-[#2a2a2a] px-2.5 py-0.5 text-[11px] font-medium text-[#e6e6e6] transition-colors hover:bg-[#343434]"
+                    >
+                      <span>Открыть релиз</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              ) : notesState?.status === "loaded" && notesState.data ? (
+                notesState.data.is_empty ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#b5b5b5]">
+                    <span>Автор не указал список изменений для этой версии</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenHomepage(
+                          notesState.data?.release_url || resolveFallbackReleaseUrl(app)
+                        )
+                      }
+                      className="win-btn inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-1 rounded border border-[#454545] bg-[#2a2a2a] px-2.5 py-0.5 text-[11px] font-medium text-[#e6e6e6] transition-colors hover:border-[#2a5e78] hover:text-[#60cdff]"
+                    >
+                      <span>Открыть релиз в браузере</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="max-h-60 overflow-y-auto pr-1.5">
+                      <MarkdownNotes
+                        markdown={notesState.data.body_markdown}
+                        onOpenExternalUrl={onOpenHomepage}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between border-t border-[#2c2c2c] pt-2 text-[11px] text-[#9c9c9c]">
+                      <span className="tabular-nums">
+                        Версия {notesState.data.version || app.latest_version || ""}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenHomepage(
+                            notesState.data?.release_url || resolveFallbackReleaseUrl(app)
+                          )
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1 text-[#9c9c9c] transition-colors hover:text-[#60cdff] hover:underline"
+                      >
+                        <span>Открыть релиз в браузере</span>
+                        <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                )
+              ) : (
+                <div
+                  aria-busy="true"
+                  className="flex items-center gap-2 py-1 text-xs text-[#b5b5b5]"
+                >
+                  <Loader2
+                    className="h-3.5 w-3.5 shrink-0 animate-spin text-[#60cdff] motion-reduce:animate-none"
+                    aria-hidden="true"
+                  />
+                  <span>Загрузка списка изменений…</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {task?.stage === "queued" && (
         <div className="flex items-center gap-2 border-t border-[#323232] pt-2.5 text-xs text-[#b5b5b5]">
           <Clock className="h-3.5 w-3.5 shrink-0 text-[#9c9c9c]" aria-hidden="true" />
@@ -370,6 +584,34 @@ export function AppCard({
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="min-w-0 break-words">{cardErrorMessage}</span>
           </div>
+
+          {hasFallbackOffer && fallbackTag && fallbackVersion && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#2a5e78]/80 bg-[#152d3a]/80 px-2.5 py-1.5 text-[11px] text-[#d6efff]">
+              <span>
+                Доступна предыдущая стабильная версия{" "}
+                <strong className="font-semibold text-[#ffffff] tabular-nums">
+                  {fallbackVersion}
+                </strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => onInstallFallback(app.id, fallbackTag)}
+                aria-disabled={isQueueBusy}
+                className={`win-btn inline-flex min-h-6 shrink-0 items-center gap-1 rounded px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                  isQueueBusy
+                    ? "cursor-default bg-[#2d4a57] text-[#a9cfe0]"
+                    : "cursor-pointer bg-[#60cdff] text-[#001f2b] hover:bg-[#77d4ff] active:bg-[#4cbbe8]"
+                }`}
+              >
+                {isDownloadMode || app.status === "not_installed" ? (
+                  <Download className="h-3 w-3 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ArrowDownToLine className="h-3 w-3 shrink-0" aria-hidden="true" />
+                )}
+                <span>{fallbackActionLabel}</span>
+              </button>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-1.5 pl-5">
             <button

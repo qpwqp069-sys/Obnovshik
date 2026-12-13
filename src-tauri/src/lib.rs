@@ -10,7 +10,7 @@ mod sources;
 mod uninstaller;
 mod version;
 
-use commands::HttpClients;
+use commands::{HttpClients, ReleaseNotesCache};
 use installer::InstallLock;
 
 #[cfg(windows)]
@@ -100,6 +100,7 @@ pub fn run() {
 
     let app_result = tauri::Builder::default()
         .manage(HttpClients { head, download })
+        .manage(ReleaseNotesCache::new())
         .manage(InstallLock::new())
         .invoke_handler(tauri::generate_handler![
             commands::get_apps_status,
@@ -111,7 +112,8 @@ pub fn run() {
             commands::open_in_folder,
             commands::open_external_url,
             commands::read_app_log,
-            commands::export_log_to_downloads
+            commands::export_log_to_downloads,
+            commands::get_release_notes
         ])
         .run(tauri::generate_context!());
 

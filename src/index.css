@@ -2,6 +2,7 @@
 
 :root {
   color-scheme: dark;
+  interpolate-size: allow-keywords;
   --win-bg: #1c1c1c;
   --win-surface: #252525;
   --win-surface-hover: #2c2c2c;
@@ -115,6 +116,35 @@ dialog.win-dialog::backdrop {
   background: rgba(0, 0, 0, 0.65);
   overflow: hidden;
   overscroll-behavior: contain;
+}
+
+/* Раскрытие блока Release Notes с поддержкой interpolate-size и fallback */
+.win-disclosure {
+  block-size: auto;
+  overflow: hidden;
+  opacity: 1;
+  transition:
+    block-size 0.24s ease-out,
+    opacity 0.2s ease-out;
+}
+
+.win-disclosure[data-open="false"] {
+  block-size: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+@starting-style {
+  .win-disclosure[data-open="true"] {
+    block-size: 0;
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .win-disclosure {
+    transition: none !important;
+  }
 }
 
 /* Компактные уведомления (только compositor opacity + translate) */

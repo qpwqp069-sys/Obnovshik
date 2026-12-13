@@ -4,10 +4,10 @@ use crate::downloads_state::{
     save_download_record_and_cleanup_old,
 };
 use crate::github::{
-    build_unique_temp_path, download_to_path_streaming, emit_progress, InstallProgressEvent,
-    InstallStage,
+    build_unique_temp_path, download_to_path_streaming_checked, emit_progress, AssetFetchError,
+    InstallProgressEvent, InstallStage,
 };
-use crate::sources::resolve_download_target;
+use crate::sources::{resolve_download_target, ResolveDownloadError};
 use crate::version::normalize_version;
 use reqwest::Client;
 use std::ffi::OsStr;
@@ -36,23 +36,54 @@ impl InstallLock {
     }
 }
 
+/// Ошибка конвейера скачивания/установки с отделением отсутствия GitHub-ассета от прочих сбоев.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallPipelineError {
+    GithubAssetMissing { failed_tag: String, message: String },
+    Final(String),
+}
+
+fn map_download_error(
+    err: AssetFetchError,
+    tag: &str,
+    allow_github_fallback: bool,
+) -> InstallPipelineError {
+    match err {
+        AssetFetchError::NotFound(msg) if allow_github_fallback => {
+            InstallPipelineError::GithubAssetMissing {
+                failed_tag: tag.to_string(),
+                message: msg,
+            }
+        }
+        other => InstallPipelineError::Final(other.into_message()),
+    }
+}
+
 /// Скачивает и (для `silent`/`interactive`) устанавливает/обновляет программу под блокировкой очереди.
-/// В режиме `download` файл сохраняется напрямую в папку пользователя «Загрузки».
+/// При `target_tag = Some(...)` скачивает строго заданный тег без права повторного fallback.
 pub async fn download_and_install_sequential(
     app: &AppConfig,
     known_tag: Option<String>,
+    target_tag: Option<String>,
     head_client: &Client,
     download_client: &Client,
     install_lock: &InstallLock,
     app_handle: &AppHandle,
-) -> Result<String, String> {
+) -> Result<String, InstallPipelineError> {
     let _queue_guard = install_lock.0.lock().await;
 
-    let result =
-        execute_install_pipeline(app, known_tag, head_client, download_client, app_handle).await;
+    let result = execute_install_pipeline(
+        app,
+        known_tag,
+        target_tag,
+        head_client,
+        download_client,
+        app_handle,
+    )
+    .await;
 
-    match &result {
-        Ok(_) => emit_progress(
+    if result.is_ok() {
+        emit_progress(
             app_handle,
             InstallProgressEvent {
                 app_id: app.id.clone(),
@@ -61,19 +92,10 @@ pub async fn download_and_install_sequential(
                 total_bytes: None,
                 percent: Some(100.0),
                 message: None,
+                fallback_tag: None,
+                fallback_version: None,
             },
-        ),
-        Err(err) => emit_progress(
-            app_handle,
-            InstallProgressEvent {
-                app_id: app.id.clone(),
-                stage: InstallStage::Failed,
-                downloaded_bytes: 0,
-                total_bytes: None,
-                percent: None,
-                message: Some(err.clone()),
-            },
-        ),
+        );
     }
 
     result
@@ -82,20 +104,51 @@ pub async fn download_and_install_sequential(
 async fn execute_install_pipeline(
     app: &AppConfig,
     known_tag: Option<String>,
+    target_tag: Option<String>,
     head_client: &Client,
     download_client: &Client,
     app_handle: &AppHandle,
-) -> Result<String, String> {
-    let resolved =
-        resolve_download_target(head_client, download_client, app, known_tag).await?;
+) -> Result<String, InstallPipelineError> {
+    let explicit_target = target_tag.filter(|t| !t.trim().is_empty());
+    let has_explicit_target = explicit_target.is_some();
+
+    let resolved = resolve_download_target(
+        head_client,
+        download_client,
+        app,
+        known_tag,
+        explicit_target,
+    )
+    .await
+    .map_err(|err| match err {
+        ResolveDownloadError::GithubAssetMissing { failed_tag, message }
+            if !has_explicit_target =>
+        {
+            InstallPipelineError::GithubAssetMissing {
+                failed_tag,
+                message,
+            }
+        }
+        ResolveDownloadError::GithubAssetMissing { message, .. }
+        | ResolveDownloadError::Other(message) => InstallPipelineError::Final(message),
+    })?;
+
+    let allow_download_fallback = resolved.is_github && !has_explicit_target;
 
     if app.effective_install_mode() == InstallMode::Download {
-        execute_portable_download(app, &resolved, download_client, app_handle).await?;
+        execute_portable_download(
+            app,
+            &resolved,
+            download_client,
+            allow_download_fallback,
+            app_handle,
+        )
+        .await?;
         return Ok(resolved.tag);
     }
 
     let temp_path = build_unique_temp_path(&app.id, &resolved.filename);
-    let temp_guard = download_to_path_streaming(
+    let temp_guard = download_to_path_streaming_checked(
         download_client,
         &resolved.url,
         &resolved.policy,
@@ -105,7 +158,8 @@ async fn execute_install_pipeline(
         resolved.suggest_vpn_on_timeout,
         app_handle,
     )
-    .await?;
+    .await
+    .map_err(|err| map_download_error(err, &resolved.tag, allow_download_fallback))?;
 
     emit_progress(
         app_handle,
@@ -116,6 +170,8 @@ async fn execute_install_pipeline(
             total_bytes: None,
             percent: None,
             message: None,
+            fallback_tag: None,
+            fallback_version: None,
         },
     );
 
@@ -125,7 +181,9 @@ async fn execute_install_pipeline(
         &app.silent_args[..]
     };
 
-    run_installer(&temp_guard.path, effective_args, &app.name).await?;
+    run_installer(&temp_guard.path, effective_args, &app.name)
+        .await
+        .map_err(InstallPipelineError::Final)?;
     Ok(resolved.tag)
 }
 
@@ -133,11 +191,13 @@ async fn execute_portable_download(
     app: &AppConfig,
     resolved: &crate::sources::ResolvedDownload,
     download_client: &Client,
+    allow_download_fallback: bool,
     app_handle: &AppHandle,
-) -> Result<(), String> {
-    let safe_filename = sanitize_download_filename(&resolved.filename)?;
-    let downloads_dir = resolve_downloads_dir()?;
-    let old_file_path = get_recorded_file_path(&app.id)?;
+) -> Result<(), InstallPipelineError> {
+    let safe_filename =
+        sanitize_download_filename(&resolved.filename).map_err(InstallPipelineError::Final)?;
+    let downloads_dir = resolve_downloads_dir().map_err(InstallPipelineError::Final)?;
+    let old_file_path = get_recorded_file_path(&app.id).map_err(InstallPipelineError::Final)?;
 
     let target_path = downloads_dir.join(&safe_filename);
     let nonce = SystemTime::now()
@@ -149,7 +209,7 @@ async fn execute_portable_download(
         std::process::id()
     ));
 
-    let mut part_guard = download_to_path_streaming(
+    let mut part_guard = download_to_path_streaming_checked(
         download_client,
         &resolved.url,
         &resolved.policy,
@@ -159,13 +219,15 @@ async fn execute_portable_download(
         resolved.suggest_vpn_on_timeout,
         app_handle,
     )
-    .await?;
+    .await
+    .map_err(|err| map_download_error(err, &resolved.tag, allow_download_fallback))?;
 
-    std::fs::rename(&part_guard.path, &target_path).map_err(|err| {
-        format!(
-            "Не удалось сохранить файл «{safe_filename}» в папку «Загрузки» (возможно, программа сейчас запущена): {err}"
-        )
-    })?;
+    std::fs::rename(&part_guard.path, &target_path)
+        .map_err(|err| {
+            InstallPipelineError::Final(format!(
+                "Не удалось сохранить файл «{safe_filename}» в папку «Загрузки» (возможно, программа сейчас запущена): {err}"
+            ))
+        })?;
     part_guard.disarm();
 
     let clean_version = normalize_version(&resolved.tag)
@@ -181,6 +243,7 @@ async fn execute_portable_download(
         old_file_path.as_deref(),
         &downloads_dir,
     )
+    .map_err(InstallPipelineError::Final)
 }
 
 /// Запускает `.msi` (через `msiexec /i <путь> /qn /norestart`), либо `.exe` с `silent_args`,
@@ -413,5 +476,24 @@ mod tests {
             without_output,
             "Установщик «App» завершился с кодом ошибки 1603"
         );
+    }
+
+    #[test]
+    fn explicit_target_tag_disables_fallback_even_on_not_found() {
+        let not_found_err = AssetFetchError::NotFound(
+            "В релизе v7.5.2 для «Telegram Desktop» не найден файл".to_string(),
+        );
+        let mapped_explicit = map_download_error(not_found_err.clone(), "v7.5.2", false);
+        assert!(matches!(mapped_explicit, InstallPipelineError::Final(_)));
+
+        let mapped_auto = map_download_error(not_found_err, "v7.5.3", true);
+        assert!(matches!(
+            mapped_auto,
+            InstallPipelineError::GithubAssetMissing { ref failed_tag, .. } if failed_tag == "v7.5.3"
+        ));
+
+        let network_err = AssetFetchError::Other("Сетевая ошибка при скачивании файла".to_string());
+        let mapped_network = map_download_error(network_err, "v7.5.3", true);
+        assert!(matches!(mapped_network, InstallPipelineError::Final(_)));
     }
 }
