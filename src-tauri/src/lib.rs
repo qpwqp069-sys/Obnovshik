@@ -4,14 +4,63 @@ mod downloads_state;
 mod github;
 mod installer;
 mod logger;
+mod notifications;
 mod process;
 mod registry;
+mod self_update;
+mod settings;
 mod sources;
+mod tray;
 mod uninstaller;
 mod version;
 
 use commands::{HttpClients, ReleaseNotesCache};
+use github::DownloadCancelRegistry;
 use installer::InstallLock;
+use self_update::SelfUpdateLock;
+use settings::SettingsState;
+use std::sync::Mutex as StdMutex;
+use tray::TrayRuntimeState;
+
+const APP_MUTEX_NAME: &str = "ObnovshikAppMutex";
+
+/// Управляемый держатель мьютекса приложения: позволяет безопасно освободить `ObnovshikAppMutex`
+/// прямо перед запуском установщика самообновления или выходом из трея.
+pub struct ManagedAppMutex {
+    #[cfg(windows)]
+    inner: StdMutex<Option<app_mutex::WindowsAppMutex>>,
+}
+
+impl ManagedAppMutex {
+    pub fn acquire_default() -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                inner: StdMutex::new(app_mutex::WindowsAppMutex::acquire(APP_MUTEX_NAME)),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    pub fn release(&self) {
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.inner.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    pub fn reacquire(&self) {
+        #[cfg(windows)]
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.is_none() {
+                *guard = app_mutex::WindowsAppMutex::acquire(APP_MUTEX_NAME);
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 mod app_mutex {
@@ -22,6 +71,10 @@ mod app_mutex {
     /// Удерживает именованный мьютекс ОС, пока запущено приложение, чтобы Inno Setup
     /// обнаруживал активный экземпляр через `AppMutex`.
     pub struct WindowsAppMutex(HANDLE);
+
+    // SAFETY: HANDLE именованного мьютекса передаётся/закрывается под защитой `StdMutex`.
+    unsafe impl Send for WindowsAppMutex {}
+    unsafe impl Sync for WindowsAppMutex {}
 
     impl WindowsAppMutex {
         pub fn acquire(name: &str) -> Option<Self> {
@@ -94,14 +147,26 @@ pub fn run() {
         }
     };
 
-    #[cfg(windows)]
-    let app_mutex = app_mutex::WindowsAppMutex::acquire("ObnovshikAppMutex");
-    logger::log_line("HTTP-клиенты и мьютекс инициализированы, запуск окна Tauri");
+    let managed_mutex = ManagedAppMutex::acquire_default();
+    let settings_state = SettingsState::load_or_default();
+    logger::log_line("HTTP-клиенты, настройки и мьютекс инициализированы, запуск окна Tauri");
 
     let app_result = tauri::Builder::default()
         .manage(HttpClients { head, download })
         .manage(ReleaseNotesCache::new())
         .manage(InstallLock::new())
+        .manage(DownloadCancelRegistry::new())
+        .manage(settings_state)
+        .manage(SelfUpdateLock::new())
+        .manage(TrayRuntimeState::new())
+        .manage(managed_mutex)
+        .setup(|app| {
+            tray::setup_tray(app)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+            notifications::ensure_registered();
+            Ok(())
+        })
+        .on_window_event(tray::handle_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::get_apps_status,
             commands::check_updates,
@@ -113,12 +178,18 @@ pub fn run() {
             commands::open_external_url,
             commands::read_app_log,
             commands::export_log_to_downloads,
-            commands::get_release_notes
+            commands::get_release_notes,
+            commands::cancel_download,
+            commands::cancel_all_downloads,
+            commands::begin_task_batch,
+            commands::finish_task_batch,
+            commands::get_app_settings,
+            commands::save_app_settings,
+            commands::check_self_update,
+            commands::start_self_update,
+            commands::cancel_self_update
         ])
         .run(tauri::generate_context!());
-
-    #[cfg(windows)]
-    drop(app_mutex);
 
     if let Err(err) = app_result {
         logger::log_line(&format!("Ошибка запуска Tauri-приложения: {err}"));

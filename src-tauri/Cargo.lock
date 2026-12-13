@@ -2341,7 +2341,7 @@ dependencies = [
 
 [[package]]
 name = "obnovshik"
-version = "1.3.1"
+version = "1.4.0"
 dependencies = [
  "regex",
  "reqwest",
@@ -2353,6 +2353,7 @@ dependencies = [
  "tauri-build",
  "tokio",
  "url",
+ "windows",
  "windows-sys 0.61.2",
  "winreg",
 ]

@@ -28,10 +28,12 @@ interface AppCardProps {
   app: AppStatusDto;
   task?: AppTaskState;
   isQueueBusy: boolean;
+  isCancelling: boolean;
   isExportingLog: boolean;
   isNotesOpen: boolean;
   notesState?: ReleaseNotesState;
   onInstallOrUpdate: (appId: string) => void;
+  onCancelDownload: (appId: string) => void;
   onInstallFallback: (appId: string, fallbackTag: string) => void;
   onUninstall: (appId: string) => void;
   onOpenInFolder: (appId: string) => void;
@@ -147,10 +149,12 @@ export function AppCard({
   app,
   task,
   isQueueBusy,
+  isCancelling,
   isExportingLog,
   isNotesOpen,
   notesState,
   onInstallOrUpdate,
+  onCancelDownload,
   onInstallFallback,
   onUninstall,
   onOpenInFolder,
@@ -557,6 +561,21 @@ export function AppCard({
         <div className="space-y-1.5 border-t border-[#323232] pt-2.5">
           <div className="flex items-center justify-between gap-2 text-xs text-[#d6d6d6] tabular-nums">
             <span>{progressStageLabel}</span>
+            {task.stage === "downloading" && (
+              <button
+                type="button"
+                onClick={() => onCancelDownload(app.id)}
+                aria-disabled={isCancelling}
+                aria-label={`Отменить скачивание ${app.name}`}
+                className={`win-btn inline-flex min-h-6 shrink-0 items-center rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  isCancelling
+                    ? "cursor-default border-[#3a3a3a] bg-[#262626] text-[#808080]"
+                    : "cursor-pointer border-[#474747] bg-[#2e2e2e] text-[#e8e8e8] hover:border-[#5a5a5a] hover:bg-[#383838]"
+                }`}
+              >
+                {isCancelling ? "Отмена…" : "Отменить"}
+              </button>
+            )}
           </div>
 
           {task.stage === "downloading" && task.percent !== null ? (

@@ -5,11 +5,18 @@ use reqwest::redirect::Policy;
 use reqwest::{Client, Response};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering as AtomicOrdering},
+    Arc, Mutex as StdMutex,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
 use url::Url;
 
 const MAX_REPO_REDIRECTS: usize = 2;
@@ -27,6 +34,7 @@ pub enum InstallStage {
     Installing,
     Uninstalling,
     Completed,
+    Cancelled,
     Failed,
 }
 
@@ -43,10 +51,11 @@ pub struct InstallProgressEvent {
     pub fallback_version: Option<String>,
 }
 
-/// Ошибка загрузки ассета или метаданных с различением отсутствия файла в релизе и сетевых сбоев.
+/// Ошибка загрузки ассета или метаданных с различением отсутствия файла, отмены и прочих сбоев.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssetFetchError {
     NotFound(String),
+    Cancelled,
     Other(String),
 }
 
@@ -54,7 +63,161 @@ impl AssetFetchError {
     pub fn into_message(self) -> String {
         match self {
             Self::NotFound(msg) | Self::Other(msg) => msg,
+            Self::Cancelled => "Скачивание отменено пользователем".to_string(),
         }
+    }
+}
+
+pub const SELF_UPDATE_CANCEL_KEY: &str = "__self_update__";
+
+struct CancelEntry {
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+    identity: Arc<()>,
+}
+
+/// Реестр токенов отмены для активных загрузок (обычных программ и самообновления).
+#[derive(Default)]
+pub struct DownloadCancelRegistry {
+    entries: Arc<StdMutex<HashMap<String, CancelEntry>>>,
+    shutting_down: AtomicBool,
+}
+
+impl DownloadCancelRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Регистрирует активное скачивание под ключом `key` и возвращает RAII-регистрацию с каналом отмены.
+    pub fn register(&self, key: &str) -> DownloadCancelRegistration {
+        let initial = self.shutting_down.load(AtomicOrdering::SeqCst);
+        let (cancel_tx, rx) = watch::channel(initial);
+        let (done_tx, done_rx) = watch::channel(false);
+        let identity = Arc::new(());
+
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(
+                key.to_string(),
+                CancelEntry {
+                    cancel_tx,
+                    done_rx,
+                    identity: Arc::clone(&identity),
+                },
+            );
+        }
+
+        DownloadCancelRegistration {
+            entries: Arc::clone(&self.entries),
+            key: key.to_string(),
+            rx,
+            done_tx,
+            identity,
+        }
+    }
+
+    /// Переводит реестр в режим завершения работы, отменяет все активные загрузки и ждёт очистки временных файлов.
+    pub async fn shutdown_and_cancel_all(&self, timeout: Duration) {
+        self.shutting_down.store(true, AtomicOrdering::SeqCst);
+        self.cancel_all_and_wait(timeout).await;
+    }
+
+    /// Инициирует отмену скачивания для указанного `key`; возвращает `true`, если активная загрузка найдена.
+    pub fn cancel(&self, key: &str) -> bool {
+        let tx = self
+            .entries
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).map(|entry| entry.cancel_tx.clone()));
+        if let Some(sender) = tx {
+            let _ = sender.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Инициирует отмену всех активных загрузок и ожидает закрытия дескрипторов и удаления `.part`/временных файлов.
+    pub async fn cancel_all_and_wait(&self, timeout: Duration) {
+        let items: Vec<(watch::Sender<bool>, watch::Receiver<bool>)> = self
+            .entries
+            .lock()
+            .map(|guard| {
+                guard
+                    .values()
+                    .map(|entry| (entry.cancel_tx.clone(), entry.done_rx.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (cancel_tx, _) in &items {
+            let _ = cancel_tx.send(true);
+        }
+
+        let deadline = Instant::now() + timeout;
+        for (_, mut done_rx) in items {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let _ = tokio::time::timeout(remaining, wait_watch_true(&mut done_rx)).await;
+        }
+    }
+}
+
+/// RAII-обёртка активной регистрации скачивания; при Drop освобождает запись и уведомляет ожидающих завершения.
+pub struct DownloadCancelRegistration {
+    entries: Arc<StdMutex<HashMap<String, CancelEntry>>>,
+    key: String,
+    pub rx: watch::Receiver<bool>,
+    done_tx: watch::Sender<bool>,
+    identity: Arc<()>,
+}
+
+impl Drop for DownloadCancelRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.entries.lock() {
+            if guard
+                .get(&self.key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.identity, &self.identity))
+            {
+                guard.remove(&self.key);
+            }
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+pub fn is_cancelled_now(cancel_rx: &Option<&mut watch::Receiver<bool>>) -> bool {
+    cancel_rx
+        .as_deref()
+        .is_some_and(|rx| *rx.borrow())
+}
+
+/// Выполняет `fut` с возможностью мгновенного прерывания через `cancel_rx`.
+pub async fn await_cancellable<T>(
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
+    fut: impl Future<Output = T>,
+) -> Result<T, ()> {
+    let Some(rx) = cancel_rx else {
+        return Ok(fut.await);
+    };
+    if *rx.borrow() {
+        return Err(());
+    }
+    tokio::select! {
+        biased;
+        _ = wait_watch_true(rx) => Err(()),
+        output = fut => Ok(output),
     }
 }
 
@@ -125,6 +288,14 @@ impl TempFileGuard {
     /// Отключает автоудаление после успешного переноса/сохранения файла.
     pub fn disarm(&mut self) {
         self.cleanup_on_drop = false;
+    }
+
+    /// Немедленно удаляет временный файл и снимает отложенное удаление в `Drop`.
+    pub fn cleanup_now(mut self) {
+        if self.cleanup_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+            self.cleanup_on_drop = false;
+        }
     }
 }
 
@@ -736,47 +907,65 @@ pub async fn fetch_text_checked(
         .map_err(|err| format_reqwest_error(context, &err, suggest_vpn_on_timeout))
 }
 
-/// Скачивает файл потоково по указанному пути `target_path` с проверкой редиректов,
-/// таймаутом каждого чанка 20 с, необязательной проверкой SHA-256 и троттлингом прогресса 100 мс,
-/// различая 404-ошибку ассета и прочие ошибки.
-pub async fn download_to_path_streaming_checked(
+/// Универсальная потоковая загрузка файла в `target_path` с произвольным callback прогресса и отменой.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_to_path_streaming_callback<F>(
     client: &Client,
     url: &str,
     policy: &RedirectPolicy,
     target_path: PathBuf,
-    app_id: &str,
     expected_sha256: Option<&str>,
     suggest_vpn_on_timeout: bool,
-    app_handle: &AppHandle,
-) -> Result<TempFileGuard, AssetFetchError> {
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    on_progress: F,
+) -> Result<TempFileGuard, AssetFetchError>
+where
+    F: FnMut(u64, Option<u64>, Option<f64>),
+{
+    if is_cancelled_now(&cancel_rx) {
+        return Err(AssetFetchError::Cancelled);
+    }
+
     let guard = TempFileGuard::new(target_path);
 
-    emit_progress(
-        app_handle,
-        InstallProgressEvent {
-            app_id: app_id.to_string(),
-            stage: InstallStage::Downloading,
-            downloaded_bytes: 0,
-            total_bytes: None,
-            percent: Some(0.0),
-            message: None,
-            fallback_tag: None,
-            fallback_version: None,
-        },
-    );
-
-    let mut response = send_get_checked_raw(
-        client,
-        url,
-        policy,
-        "при скачивании файла",
-        suggest_vpn_on_timeout,
-        None,
-        &[],
+    let response = await_cancellable(
+        cancel_rx.as_deref_mut(),
+        send_get_checked_raw(
+            client,
+            url,
+            policy,
+            "при скачивании файла",
+            suggest_vpn_on_timeout,
+            None,
+            &[],
+        ),
     )
     .await
+    .map_err(|()| AssetFetchError::Cancelled)?
     .map_err(FetchHttpError::into_asset_fetch_error)?;
 
+    stream_response_to_file_checked(
+        response,
+        guard,
+        expected_sha256,
+        suggest_vpn_on_timeout,
+        cancel_rx,
+        on_progress,
+    )
+    .await
+}
+
+async fn stream_response_to_file_checked<F>(
+    mut response: Response,
+    guard: TempFileGuard,
+    expected_sha256: Option<&str>,
+    suggest_vpn_on_timeout: bool,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    mut on_progress: F,
+) -> Result<TempFileGuard, AssetFetchError>
+where
+    F: FnMut(u64, Option<u64>, Option<f64>),
+{
     let total_bytes = response.content_length();
     let mut file = tokio::fs::File::create(&guard.path)
         .await
@@ -788,81 +977,93 @@ pub async fn download_to_path_streaming_checked(
     let mut downloaded_bytes: u64 = 0;
     let mut last_emit = Instant::now();
 
-    loop {
-        let chunk_res = tokio::time::timeout(CHUNK_READ_TIMEOUT, response.chunk())
+    let stream_res: Result<(), AssetFetchError> = async {
+        loop {
+            if is_cancelled_now(&cancel_rx) {
+                return Err(AssetFetchError::Cancelled);
+            }
+
+            let chunk_step = await_cancellable(
+                cancel_rx.as_deref_mut(),
+                tokio::time::timeout(CHUNK_READ_TIMEOUT, response.chunk()),
+            )
             .await
-            .map_err(|_| {
+            .map_err(|()| AssetFetchError::Cancelled)?;
+
+            let chunk_res = chunk_step.map_err(|_| {
                 AssetFetchError::Other(timeout_error_message(
                     "во время скачивания файла",
                     suggest_vpn_on_timeout,
                 ))
             })?;
 
-        let Some(chunk) = chunk_res.map_err(|err| {
-            AssetFetchError::Other(format_reqwest_error(
-                "во время скачивания файла",
-                &err,
-                suggest_vpn_on_timeout,
-            ))
-        })?
-        else {
-            break;
-        };
+            let Some(chunk) = chunk_res.map_err(|err| {
+                AssetFetchError::Other(format_reqwest_error(
+                    "во время скачивания файла",
+                    &err,
+                    suggest_vpn_on_timeout,
+                ))
+            })?
+            else {
+                break;
+            };
 
-        if let Some(ref mut digest) = hasher {
-            digest.update(&chunk);
-        }
+            if is_cancelled_now(&cancel_rx) {
+                return Err(AssetFetchError::Cancelled);
+            }
 
-        file.write_all(&chunk)
-            .await
-            .map_err(|err| AssetFetchError::Other(format!("Ошибка записи скачанного файла: {err}")))?;
-        downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+            if let Some(ref mut digest) = hasher {
+                digest.update(&chunk);
+            }
 
-        if last_emit.elapsed() >= PROGRESS_THROTTLE {
-            emit_progress(
-                app_handle,
-                InstallProgressEvent {
-                    app_id: app_id.to_string(),
-                    stage: InstallStage::Downloading,
+            file.write_all(&chunk)
+                .await
+                .map_err(|err| AssetFetchError::Other(format!("Ошибка записи скачанного файла: {err}")))?;
+            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+
+            if last_emit.elapsed() >= PROGRESS_THROTTLE {
+                on_progress(
                     downloaded_bytes,
                     total_bytes,
-                    percent: compute_percent(downloaded_bytes, total_bytes),
-                    message: None,
-                    fallback_tag: None,
-                    fallback_version: None,
-                },
-            );
-            last_emit = Instant::now();
+                    compute_percent(downloaded_bytes, total_bytes),
+                );
+                last_emit = Instant::now();
+            }
         }
+
+        file.flush().await.map_err(|err| {
+            AssetFetchError::Other(format!("Не удалось завершить запись скачанного файла: {err}"))
+        })?;
+
+        if let (Some(expected), Some(digest)) = (expected_sha256, hasher) {
+            let actual = encode_lower_hex(&digest.finalize());
+            if !actual.eq_ignore_ascii_case(expected.trim()) {
+                return Err(AssetFetchError::Other(format!(
+                    "Контрольная сумма SHA-256 скачанного файла не совпадает с официальной (ожидалось {}, получено {})",
+                    expected.trim(),
+                    actual
+                )));
+            }
+        }
+
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = stream_res {
+        // Явно закрываем Win32/OS-дескриптор файла до удаления `.part` / `%TEMP%`.
+        let std_file = file.into_std().await;
+        drop(std_file);
+        guard.cleanup_now();
+        return Err(err);
     }
 
-    file.flush().await.map_err(|err| {
-        AssetFetchError::Other(format!("Не удалось завершить запись скачанного файла: {err}"))
-    })?;
+    drop(file.into_std().await);
 
-    if let (Some(expected), Some(digest)) = (expected_sha256, hasher) {
-        let actual = encode_lower_hex(&digest.finalize());
-        if !actual.eq_ignore_ascii_case(expected.trim()) {
-            return Err(AssetFetchError::Other(format!(
-                "Контрольная сумма SHA-256 скачанного файла не совпадает с официальной (ожидалось {}, получено {})",
-                expected.trim(),
-                actual
-            )));
-        }
-    }
-
-    emit_progress(
-        app_handle,
-        InstallProgressEvent {
-            app_id: app_id.to_string(),
-            stage: InstallStage::Downloading,
-            downloaded_bytes,
-            total_bytes: total_bytes.or(Some(downloaded_bytes)),
-            percent: Some(100.0),
-            message: None,
-            fallback_tag: None,
-            fallback_version: None,
-        },
+    on_progress(
+        downloaded_bytes,
+        total_bytes.or(Some(downloaded_bytes)),
+        Some(100.0),
     );
 
     Ok(guard)
@@ -1272,6 +1473,79 @@ mod tests {
             FallbackDecision::NotNewer(ref msg) if msg.contains("старее") && msg.contains("7.5.2")
         ));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_streaming_download_closes_and_deletes_part_file() -> Result<(), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+
+        let (wrote_first_tx, wrote_first_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = socket.read(&mut req_buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nContent-Type: application/octet-stream\r\n\r\n";
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&[0x55u8; 4096]).await;
+                let _ = socket.flush().await;
+                let _ = wrote_first_tx.send(());
+                // Удерживаем соединение открытым дольше обычного, чтобы проверить мгновенную отмену.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let registry = DownloadCancelRegistry::new();
+        let mut reg = registry.register("test-cancel-app");
+
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let response = client
+            .get(format!("http://{addr}/payload.bin"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let part_path = std::env::temp_dir().join(format!(
+            "obnovshik-cancel-test-{}.part",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&part_path);
+        let guard = TempFileGuard::new(part_path.clone());
+
+        let cancel_task = tokio::spawn(async move {
+            let _ = wrote_first_rx.await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(registry.cancel("test-cancel-app"));
+        });
+
+        let res = stream_response_to_file_checked(
+            response,
+            guard,
+            None,
+            false,
+            Some(&mut reg.rx),
+            |_, _, _| {},
+        )
+        .await;
+
+        assert!(matches!(res, Err(AssetFetchError::Cancelled)));
+        assert!(
+            !part_path.exists(),
+            "temporary .part file must be closed and deleted on cancel: {}",
+            part_path.display()
+        );
+
+        let _ = cancel_task.await;
+        server.abort();
         Ok(())
     }
 }

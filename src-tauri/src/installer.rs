@@ -4,9 +4,11 @@ use crate::downloads_state::{
     save_download_record_and_cleanup_old,
 };
 use crate::github::{
-    build_unique_temp_path, download_to_path_streaming_checked, emit_progress, AssetFetchError,
-    InstallProgressEvent, InstallStage,
+    await_cancellable, build_unique_temp_path, download_to_path_streaming_callback, emit_progress,
+    AssetFetchError, DownloadCancelRegistry, InstallProgressEvent, InstallStage, RedirectPolicy,
+    TempFileGuard,
 };
+use crate::tray::update_tray_activity_tooltip;
 use crate::sources::{resolve_download_target, ResolveDownloadError};
 use crate::version::normalize_version;
 use reqwest::Client;
@@ -36,10 +38,11 @@ impl InstallLock {
     }
 }
 
-/// Ошибка конвейера скачивания/установки с отделением отсутствия GitHub-ассета от прочих сбоев.
+/// Ошибка конвейера скачивания/установки с отделением отсутствия GitHub-ассета и отмены от прочих сбоев.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallPipelineError {
     GithubAssetMissing { failed_tag: String, message: String },
+    Cancelled,
     Final(String),
 }
 
@@ -55,12 +58,14 @@ fn map_download_error(
                 message: msg,
             }
         }
+        AssetFetchError::Cancelled => InstallPipelineError::Cancelled,
         other => InstallPipelineError::Final(other.into_message()),
     }
 }
 
 /// Скачивает и (для `silent`/`interactive`) устанавливает/обновляет программу под блокировкой очереди.
 /// При `target_tag = Some(...)` скачивает строго заданный тег без права повторного fallback.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_and_install_sequential(
     app: &AppConfig,
     known_tag: Option<String>,
@@ -68,6 +73,7 @@ pub async fn download_and_install_sequential(
     head_client: &Client,
     download_client: &Client,
     install_lock: &InstallLock,
+    cancel_registry: &DownloadCancelRegistry,
     app_handle: &AppHandle,
 ) -> Result<String, InstallPipelineError> {
     let _queue_guard = install_lock.0.lock().await;
@@ -78,6 +84,7 @@ pub async fn download_and_install_sequential(
         target_tag,
         head_client,
         download_client,
+        cancel_registry,
         app_handle,
     )
     .await;
@@ -107,19 +114,45 @@ async fn execute_install_pipeline(
     target_tag: Option<String>,
     head_client: &Client,
     download_client: &Client,
+    cancel_registry: &DownloadCancelRegistry,
     app_handle: &AppHandle,
 ) -> Result<String, InstallPipelineError> {
     let explicit_target = target_tag.filter(|t| !t.trim().is_empty());
     let has_explicit_target = explicit_target.is_some();
 
-    let resolved = resolve_download_target(
-        head_client,
-        download_client,
-        app,
-        known_tag,
-        explicit_target,
+    let mut cancel_reg = cancel_registry.register(&app.id);
+
+    emit_progress(
+        app_handle,
+        InstallProgressEvent {
+            app_id: app.id.clone(),
+            stage: InstallStage::Downloading,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: Some(0.0),
+            message: None,
+            fallback_tag: None,
+            fallback_version: None,
+        },
+    );
+
+    update_tray_activity_tooltip(
+        app_handle,
+        Some(format!("подготовка {}…", app.name)),
+    );
+
+    let resolved = await_cancellable(
+        Some(&mut cancel_reg.rx),
+        resolve_download_target(
+            head_client,
+            download_client,
+            app,
+            known_tag,
+            explicit_target,
+        ),
     )
     .await
+    .map_err(|()| InstallPipelineError::Cancelled)?
     .map_err(|err| match err {
         ResolveDownloadError::GithubAssetMissing { failed_tag, message }
             if !has_explicit_target =>
@@ -141,25 +174,36 @@ async fn execute_install_pipeline(
             &resolved,
             download_client,
             allow_download_fallback,
+            &mut cancel_reg.rx,
             app_handle,
         )
         .await?;
+        drop(cancel_reg);
         return Ok(resolved.tag);
     }
 
     let temp_path = build_unique_temp_path(&app.id, &resolved.filename);
-    let temp_guard = download_to_path_streaming_checked(
+    let temp_guard = stream_app_download(
         download_client,
         &resolved.url,
         &resolved.policy,
         temp_path,
-        &app.id,
+        app,
         resolved.expected_sha256.as_deref(),
         resolved.suggest_vpn_on_timeout,
+        &mut cancel_reg.rx,
         app_handle,
     )
     .await
     .map_err(|err| map_download_error(err, &resolved.tag, allow_download_fallback))?;
+
+    // Снимаем регистрацию отмены до запуска .exe/.msi, чтобы не прерывать системный установщик.
+    drop(cancel_reg);
+
+    update_tray_activity_tooltip(
+        app_handle,
+        Some(format!("установка {}…", app.name)),
+    );
 
     emit_progress(
         app_handle,
@@ -192,6 +236,7 @@ async fn execute_portable_download(
     resolved: &crate::sources::ResolvedDownload,
     download_client: &Client,
     allow_download_fallback: bool,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     app_handle: &AppHandle,
 ) -> Result<(), InstallPipelineError> {
     let safe_filename =
@@ -209,14 +254,15 @@ async fn execute_portable_download(
         std::process::id()
     ));
 
-    let mut part_guard = download_to_path_streaming_checked(
+    let mut part_guard = stream_app_download(
         download_client,
         &resolved.url,
         &resolved.policy,
         part_path,
-        &app.id,
+        app,
         resolved.expected_sha256.as_deref(),
         resolved.suggest_vpn_on_timeout,
+        cancel_rx,
         app_handle,
     )
     .await
@@ -244,6 +290,61 @@ async fn execute_portable_download(
         &downloads_dir,
     )
     .map_err(InstallPipelineError::Final)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_app_download(
+    client: &Client,
+    url: &str,
+    policy: &RedirectPolicy,
+    target_path: std::path::PathBuf,
+    app: &AppConfig,
+    expected_sha256: Option<&str>,
+    suggest_vpn_on_timeout: bool,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    app_handle: &AppHandle,
+) -> Result<TempFileGuard, AssetFetchError> {
+    update_tray_activity_tooltip(
+        app_handle,
+        Some(format!("скачивание {}…", app.name)),
+    );
+
+    let app_id = app.id.clone();
+    let app_name = app.name.clone();
+    let handle_clone = app_handle.clone();
+
+    download_to_path_streaming_callback(
+        client,
+        url,
+        policy,
+        target_path,
+        expected_sha256,
+        suggest_vpn_on_timeout,
+        Some(cancel_rx),
+        move |downloaded_bytes, total_bytes, percent| {
+            let pct_suffix = percent
+                .map(|p| format!(" ({}%)", p.round() as u64))
+                .unwrap_or_default();
+            update_tray_activity_tooltip(
+                &handle_clone,
+                Some(format!("скачивание {app_name}{pct_suffix}")),
+            );
+            emit_progress(
+                &handle_clone,
+                InstallProgressEvent {
+                    app_id: app_id.clone(),
+                    stage: InstallStage::Downloading,
+                    downloaded_bytes,
+                    total_bytes,
+                    percent,
+                    message: None,
+                    fallback_tag: None,
+                    fallback_version: None,
+                },
+            );
+        },
+    )
+    .await
 }
 
 /// Запускает `.msi` (через `msiexec /i <путь> /qn /norestart`), либо `.exe` с `silent_args`,

@@ -2,6 +2,7 @@
 
 :root {
   color-scheme: dark;
+  accent-color: #60cdff;
   interpolate-size: allow-keywords;
   --win-bg: #1c1c1c;
   --win-surface: #252525;

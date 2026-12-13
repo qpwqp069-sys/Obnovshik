@@ -34,6 +34,7 @@ export type InstallStage =
   | "installing"
   | "uninstalling"
   | "completed"
+  | "cancelled"
   | "failed";
 
 export interface InstallProgressEvent {
@@ -51,6 +52,7 @@ export interface InstallFailurePayload {
   message: string;
   fallback_tag?: string | null;
   fallback_version?: string | null;
+  cancelled?: boolean;
 }
 
 export interface AppTaskState {
@@ -66,10 +68,51 @@ export interface AppTaskState {
 
 export type FilterTab = "all" | "installed" | "updates";
 
-export interface SuccessToastItem {
+export type ToastVariant = "success" | "neutral";
+
+export interface ToastItem {
   id: number;
   message: string;
+  variant: ToastVariant;
   isClosing: boolean;
+}
+
+export type CloseBehavior = "exit" | "minimize_to_tray";
+export type TrayCompletionBehavior = "notify_only" | "notify_and_exit";
+
+export interface AppSettings {
+  auto_check_updates: boolean;
+  close_behavior: CloseBehavior;
+  tray_completion_behavior: TrayCompletionBehavior;
+}
+
+export interface SelfUpdateCheckDto {
+  current_version: string;
+  has_update: boolean;
+  latest_version: string | null;
+  latest_tag: string | null;
+  release_url: string;
+  release_notes: string;
+  has_installer_asset: boolean;
+  asset_name: string | null;
+}
+
+export type SelfUpdateStage = "downloading" | "launching" | "cancelled" | "failed";
+
+export interface SelfUpdateProgressEvent {
+  stage: SelfUpdateStage;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
+  message: string | null;
+}
+
+export interface SelfUpdateTaskState {
+  stage: SelfUpdateStage;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  message: string | null;
 }
 
 export interface ExportedLogFileDto {

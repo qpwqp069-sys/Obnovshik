@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -8,6 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Settings,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -17,8 +19,10 @@ import {
   ProcessConfirmDialog,
   type ProcessActionKind,
 } from "./components/ProcessConfirmDialog";
+import { SettingsModal } from "./components/SettingsModal";
 import { ToastStack } from "./components/ToastStack";
 import type {
+  AppSettings,
   AppStatusDto,
   AppTaskState,
   ExportedLogFileDto,
@@ -27,7 +31,11 @@ import type {
   InstallProgressEvent,
   ReleaseNotesDto,
   ReleaseNotesState,
-  SuccessToastItem,
+  SelfUpdateCheckDto,
+  SelfUpdateProgressEvent,
+  SelfUpdateTaskState,
+  ToastItem,
+  ToastVariant,
 } from "./types/app";
 
 function buildNotesVersionKey(app: AppStatusDto): string {
@@ -45,6 +53,7 @@ function extractInstallFailure(err: unknown): InstallFailurePayload {
       message: err,
       fallback_tag: null,
       fallback_version: null,
+      cancelled: false,
     };
   }
   if (err && typeof err === "object") {
@@ -58,6 +67,7 @@ function extractInstallFailure(err: unknown): InstallFailurePayload {
           typeof candidate.fallback_version === "string"
             ? candidate.fallback_version
             : null,
+        cancelled: Boolean(candidate.cancelled),
       };
     }
   }
@@ -65,8 +75,15 @@ function extractInstallFailure(err: unknown): InstallFailurePayload {
     message: "Не удалось установить обновление программы",
     fallback_tag: null,
     fallback_version: null,
+    cancelled: false,
   };
 }
+
+const DEFAULT_APP_SETTINGS: AppSettings = {
+  auto_check_updates: true,
+  close_behavior: "exit",
+  tray_completion_behavior: "notify_only",
+};
 
 interface PendingProcessPrompt {
   app: AppStatusDto;
@@ -147,11 +164,23 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
 
   const [taskStates, setTaskStates] = useState<Record<string, AppTaskState>>({});
+  const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({});
   const [isQueueRunning, setIsQueueRunning] = useState(false);
   const [pendingPrompt, setPendingPrompt] = useState<PendingProcessPrompt | null>(null);
   const [isClosingProcess, setIsClosingProcess] = useState(false);
   const [processCloseError, setProcessCloseError] = useState<string | null>(null);
-  const [toasts, setToasts] = useState<SuccessToastItem[]>([]);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const [appVersion, setAppVersion] = useState("1.4.0");
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [selfUpdateInfo, setSelfUpdateInfo] = useState<SelfUpdateCheckDto | null>(null);
+  const [isCheckingSelfUpdate, setIsCheckingSelfUpdate] = useState(false);
+  const [selfUpdateError, setSelfUpdateError] = useState<string | null>(null);
+  const [selfUpdateTask, setSelfUpdateTask] = useState<SelfUpdateTaskState | null>(null);
+  const [isCancellingSelfUpdate, setIsCancellingSelfUpdate] = useState(false);
 
   const [isLogModalOpen, setIsLogModalOpen] = useState(false);
   const [logContent, setLogContent] = useState("");
@@ -165,6 +194,7 @@ export function App() {
 
   const queueRef = useRef<QueuedInstallTask[]>([]);
   const queueBusyRef = useRef(false);
+  const isBatchUpdateAllRef = useRef(false);
   const appsRef = useRef<AppStatusDto[]>([]);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const scanRequestIdRef = useRef(0);
@@ -198,23 +228,50 @@ export function App() {
     };
   }, []);
 
-  const pushToast = useCallback((message: string) => {
-    const id = ++toastCounterRef.current;
-    setToasts((prev) => [...prev, { id, message, isClosing: false }].slice(-4));
-
-    const fadeTimer = window.setTimeout(() => {
-      toastTimersRef.current.delete(fadeTimer);
+  const pushToast = useCallback(
+    (message: string, variant: ToastVariant = "success") => {
+      const id = ++toastCounterRef.current;
       setToasts((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, isClosing: true } : item))
+        [...prev, { id, message, variant, isClosing: false }].slice(-4)
       );
-    }, 4100);
-    toastTimersRef.current.add(fadeTimer);
 
-    const removeTimer = window.setTimeout(() => {
-      toastTimersRef.current.delete(removeTimer);
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 4500);
-    toastTimersRef.current.add(removeTimer);
+      const fadeTimer = window.setTimeout(() => {
+        toastTimersRef.current.delete(fadeTimer);
+        setToasts((prev) =>
+          prev.map((item) => (item.id === id ? { ...item, isClosing: true } : item))
+        );
+      }, 4100);
+      toastTimersRef.current.add(fadeTimer);
+
+      const removeTimer = window.setTimeout(() => {
+        toastTimersRef.current.delete(removeTimer);
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 4500);
+      toastTimersRef.current.add(removeTimer);
+    },
+    []
+  );
+
+  const runSelfUpdateCheck = useCallback(async (silentOnError: boolean) => {
+    setIsCheckingSelfUpdate(true);
+    if (!silentOnError) {
+      setSelfUpdateError(null);
+    }
+    try {
+      const info = await invoke<SelfUpdateCheckDto>("check_self_update");
+      setSelfUpdateInfo(info);
+      setSelfUpdateError(null);
+    } catch (err) {
+      if (!silentOnError) {
+        const msg =
+          typeof err === "string"
+            ? err
+            : "Не удалось проверить обновления «Обновщика»";
+        setSelfUpdateError(msg);
+      }
+    } finally {
+      setIsCheckingSelfUpdate(false);
+    }
   }, []);
 
   const loadLocalStatus = useCallback(async () => {
@@ -252,12 +309,57 @@ export function App() {
   }, [loadLocalStatus]);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let active = true;
+
+    void getVersion()
+      .then((ver) => {
+        if (active && ver) {
+          setAppVersion(ver);
+        }
+      })
+      .catch(() => {});
+
+    void invoke<AppSettings>("get_app_settings")
+      .then((loaded) => {
+        if (!active) {
+          return;
+        }
+        setSettings(loaded);
+        if (loaded.auto_check_updates) {
+          void runSelfUpdateCheck(true);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [runSelfUpdateCheck]);
+
+  useEffect(() => {
+    let unlistenInstall: (() => void) | undefined;
+    let unlistenSelfUpdate: (() => void) | undefined;
 
     void listen<InstallProgressEvent>("install-progress", (event) => {
       const payload = event.payload;
+      if (
+        payload.stage === "completed" ||
+        payload.stage === "cancelled" ||
+        payload.stage === "failed" ||
+        payload.stage === "installing"
+      ) {
+        setCancellingIds((prev) => {
+          if (!prev[payload.app_id]) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[payload.app_id];
+          return next;
+        });
+      }
+
       setTaskStates((prev) => {
-        if (payload.stage === "completed") {
+        if (payload.stage === "completed" || payload.stage === "cancelled") {
           const next = { ...prev };
           delete next[payload.app_id];
           return next;
@@ -279,15 +381,40 @@ export function App() {
         };
       });
     }).then((fn) => {
-      unlisten = fn;
+      unlistenInstall = fn;
+    });
+
+    void listen<SelfUpdateProgressEvent>("self-update-progress", (event) => {
+      const payload = event.payload;
+      if (payload.stage === "cancelled") {
+        setIsCancellingSelfUpdate(false);
+        setSelfUpdateTask(null);
+        pushToast("Скачивание обновления Обновщика отменено", "neutral");
+        return;
+      }
+      if (payload.stage === "failed" || payload.stage === "launching") {
+        setIsCancellingSelfUpdate(false);
+      }
+      setSelfUpdateTask({
+        stage: payload.stage,
+        downloadedBytes: payload.downloaded_bytes,
+        totalBytes: payload.total_bytes,
+        percent: payload.percent,
+        message: payload.message,
+      });
+    }).then((fn) => {
+      unlistenSelfUpdate = fn;
     });
 
     return () => {
-      if (unlisten) {
-        unlisten();
+      if (unlistenInstall) {
+        unlistenInstall();
+      }
+      if (unlistenSelfUpdate) {
+        unlistenSelfUpdate();
       }
     };
-  }, []);
+  }, [pushToast]);
 
   const askUserToCloseProcess = useCallback(
     (app: AppStatusDto, actionKind: ProcessActionKind): Promise<boolean> => {
@@ -307,6 +434,7 @@ export function App() {
 
     queueBusyRef.current = true;
     setIsQueueRunning(true);
+    void invoke("begin_task_batch");
 
     try {
       while (queueRef.current.length > 0) {
@@ -372,6 +500,36 @@ export function App() {
           pushToast(toastMessage);
         } catch (err) {
           const failure = extractInstallFailure(err);
+          setCancellingIds((prev) => {
+            if (!prev[appId]) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[appId];
+            return next;
+          });
+
+          if (failure.cancelled) {
+            const stopBatch = isBatchUpdateAllRef.current;
+            if (stopBatch) {
+              queueRef.current = [];
+            }
+            setTaskStates((prev) => {
+              const next = { ...prev };
+              delete next[appId];
+              if (stopBatch) {
+                for (const [id, st] of Object.entries(next)) {
+                  if (st.stage === "queued") {
+                    delete next[id];
+                  }
+                }
+              }
+              return next;
+            });
+            pushToast(`Скачивание ${currentApp.name} отменено`, "neutral");
+            continue;
+          }
+
           const allowFallback = targetTag === null;
           setTaskStates((prev) => ({
             ...prev,
@@ -389,13 +547,15 @@ export function App() {
         }
       }
     } finally {
+      isBatchUpdateAllRef.current = false;
       queueBusyRef.current = false;
       setIsQueueRunning(false);
+      void invoke("finish_task_batch");
     }
   }, [askUserToCloseProcess, pushToast]);
 
   const enqueueInstallTasks = useCallback(
-    (tasks: QueuedInstallTask[]) => {
+    (tasks: QueuedInstallTask[], asUpdateAllBatch = false) => {
       const pendingSet = new Set(queueRef.current.map((entry) => entry.appId));
       const added: string[] = [];
 
@@ -409,6 +569,12 @@ export function App() {
 
       if (added.length === 0) {
         return;
+      }
+
+      if (!queueBusyRef.current) {
+        isBatchUpdateAllRef.current = asUpdateAllBatch;
+      } else if (asUpdateAllBatch) {
+        isBatchUpdateAllRef.current = true;
       }
 
       setTaskStates((prev) => {
@@ -440,11 +606,53 @@ export function App() {
   );
 
   const enqueueApps = useCallback(
-    (appIds: string[]) => {
-      enqueueInstallTasks(appIds.map((appId) => ({ appId, targetTag: null })));
+    (appIds: string[], asUpdateAllBatch = false) => {
+      enqueueInstallTasks(
+        appIds.map((appId) => ({ appId, targetTag: null })),
+        asUpdateAllBatch
+      );
     },
     [enqueueInstallTasks]
   );
+
+  const handleCancelDownload = useCallback(async (appId: string) => {
+    setCancellingIds((prev) => ({ ...prev, [appId]: true }));
+    if (isBatchUpdateAllRef.current && queueRef.current.length > 0) {
+      queueRef.current = [];
+      setTaskStates((prev) => {
+        const next = { ...prev };
+        for (const [id, st] of Object.entries(next)) {
+          if (id !== appId && st.stage === "queued") {
+            delete next[id];
+          }
+        }
+        return next;
+      });
+    }
+
+    try {
+      const cancelled = await invoke<boolean>("cancel_download", { appId });
+      if (!cancelled) {
+        setCancellingIds((prev) => {
+          if (!prev[appId]) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[appId];
+          return next;
+        });
+      }
+    } catch {
+      setCancellingIds((prev) => {
+        if (!prev[appId]) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[appId];
+        return next;
+      });
+    }
+  }, []);
 
   const handleInstallFallback = useCallback(
     (appId: string, fallbackTag: string) => {
@@ -515,7 +723,70 @@ export function App() {
       .filter((app) => app.status === "update_available")
       .map((app) => app.id);
     if (updatableIds.length > 0) {
-      enqueueApps(updatableIds);
+      enqueueApps(updatableIds, true);
+    }
+  };
+
+  const handleOpenSettings = () => {
+    setSettingsError(null);
+    setIsSettingsOpen(true);
+  };
+
+  const handleUpdateSettings = async (next: AppSettings) => {
+    const previous = settings;
+    setSettings(next);
+    setSettingsError(null);
+    setIsSavingSettings(true);
+    try {
+      const saved = await invoke<AppSettings>("save_app_settings", { settings: next });
+      setSettings(saved);
+    } catch (err) {
+      setSettings(previous);
+      setSettingsError(
+        typeof err === "string" ? err : "Не удалось сохранить настройки"
+      );
+    } finally {
+      setIsSavingSettings(false);
+    }
+  };
+
+  const handleStartSelfUpdate = async () => {
+    setSelfUpdateError(null);
+    setIsCancellingSelfUpdate(false);
+    setSelfUpdateTask({
+      stage: "downloading",
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+      message: "Подготовка загрузки…",
+    });
+
+    try {
+      await invoke<boolean>("start_self_update");
+    } catch (err) {
+      const msg =
+        typeof err === "string"
+          ? err
+          : "Не удалось загрузить или запустить обновление «Обновщика»";
+      setSelfUpdateTask({
+        stage: "failed",
+        downloadedBytes: 0,
+        totalBytes: null,
+        percent: null,
+        message: msg,
+      });
+    }
+  };
+
+  const handleCancelSelfUpdate = async () => {
+    setIsCancellingSelfUpdate(true);
+    try {
+      const cancelled = await invoke<boolean>("cancel_self_update");
+      if (!cancelled) {
+        setIsCancellingSelfUpdate(false);
+      }
+    } catch {
+      setIsCancellingSelfUpdate(false);
     }
   };
 
@@ -969,6 +1240,26 @@ export function App() {
             />
             <span>{isChecking ? "Проверка…" : "Проверить обновления"}</span>
           </button>
+
+          <button
+            type="button"
+            onClick={handleOpenSettings}
+            title="Настройки"
+            aria-label={
+              selfUpdateInfo?.has_update
+                ? "Настройки — доступно обновление Обновщика"
+                : "Настройки"
+            }
+            className="win-btn relative inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-md border border-[#3f3f3f] bg-[#2d2d2d] text-[#e6e6e6] transition-colors hover:bg-[#383838] active:bg-[#2a2a2a]"
+          >
+            <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {selfUpdateInfo?.has_update && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-[#60cdff] ring-2 ring-[#2d2d2d]"
+              />
+            )}
+          </button>
         </div>
       </header>
 
@@ -1121,10 +1412,12 @@ export function App() {
                     app={app}
                     task={taskStates[app.id]}
                     isQueueBusy={isQueueRunning}
+                    isCancelling={Boolean(cancellingIds[app.id])}
                     isExportingLog={isExportingLog}
                     isNotesOpen={Boolean(expandedNotesById[app.id])}
                     notesState={matchingNotes}
                     onInstallOrUpdate={(id) => enqueueApps([id])}
+                    onCancelDownload={(id) => void handleCancelDownload(id)}
                     onInstallFallback={(id, fallbackTag) =>
                       handleInstallFallback(id, fallbackTag)
                     }
@@ -1155,6 +1448,25 @@ export function App() {
         exportError={logExportError}
         onDownload={() => void handleDownloadLog(logContextError)}
         onClose={handleCloseLogModal}
+      />
+
+      <SettingsModal
+        isOpen={isSettingsOpen}
+        appVersion={appVersion}
+        settings={settings}
+        isSavingSettings={isSavingSettings}
+        settingsError={settingsError}
+        selfUpdateInfo={selfUpdateInfo}
+        isCheckingSelfUpdate={isCheckingSelfUpdate}
+        selfUpdateError={selfUpdateError}
+        selfUpdateTask={selfUpdateTask}
+        isCancellingSelfUpdate={isCancellingSelfUpdate}
+        onUpdateSettings={(next) => void handleUpdateSettings(next)}
+        onCheckSelfUpdate={() => void runSelfUpdateCheck(false)}
+        onStartSelfUpdate={() => void handleStartSelfUpdate()}
+        onCancelSelfUpdate={() => void handleCancelSelfUpdate()}
+        onOpenExternalUrl={(url) => void handleOpenHomepage(url)}
+        onClose={() => setIsSettingsOpen(false)}
       />
 
       <ProcessConfirmDialog

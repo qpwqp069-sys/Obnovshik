@@ -3,14 +3,19 @@ use crate::downloads_state::{
     open_app_download_in_folder, remove_downloaded_app, scan_downloaded_apps, DownloadedAppRecord,
 };
 use crate::github::{
-    emit_progress, resolve_github_fallback_release, FallbackDecision, InstallProgressEvent,
-    InstallStage,
+    emit_progress, resolve_github_fallback_release, DownloadCancelRegistry, FallbackDecision,
+    InstallProgressEvent, InstallStage, SELF_UPDATE_CANCEL_KEY,
 };
 use crate::installer::{download_and_install_sequential, InstallLock, InstallPipelineError};
 use crate::logger::{self, ExportedLogFile};
 use crate::process::{is_process_running, terminate_process};
 use crate::registry::{scan_installed_apps_cancellable, InstalledAppInfo};
+use crate::self_update::{
+    check_self_update_status, download_and_launch_self_update, SelfUpdateCheckDto, SelfUpdateLock,
+};
+use crate::settings::{AppSettings, SettingsState};
 use crate::sources::{check_latest_version, fetch_release_notes, ReleaseNotesResult};
+use crate::tray::{update_tray_activity_tooltip, ActiveOpGuard, TrayRuntimeState};
 use crate::uninstaller::run_registry_uninstall;
 use crate::version::normalize_version;
 use reqwest::Client;
@@ -253,6 +258,7 @@ pub struct InstallFailureDto {
     pub message: String,
     pub fallback_tag: Option<String>,
     pub fallback_version: Option<String>,
+    pub cancelled: bool,
 }
 
 /// Последовательно скачивает, устанавливает/сохраняет программу и пересканирует её локальный статус.
@@ -265,13 +271,18 @@ pub async fn install_or_update_app(
     target_tag: Option<String>,
     clients: tauri::State<'_, HttpClients>,
     install_lock: tauri::State<'_, InstallLock>,
+    cancel_registry: tauri::State<'_, DownloadCancelRegistry>,
+    tray_state: tauri::State<'_, TrayRuntimeState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AppStatusDto, InstallFailureDto> {
     let app = find_app_config(&app_id).map_err(|msg| InstallFailureDto {
         message: msg,
         fallback_tag: None,
         fallback_version: None,
+        cancelled: false,
     })?;
+
+    let _op_guard = ActiveOpGuard::start(&app_handle, tray_state.inner());
 
     let clean_target_tag = target_tag
         .map(|t| t.trim().to_string())
@@ -284,17 +295,31 @@ pub async fn install_or_update_app(
         &clients.head,
         &clients.download,
         install_lock.inner(),
+        cancel_registry.inner(),
         &app_handle,
     )
     .await
     {
         Ok(installed_tag) => installed_tag,
+        Err(InstallPipelineError::Cancelled) => {
+            logger::log_line(&format!("Скачивание «{}» отменено пользователем", app.name));
+            tray_state.record_task_outcome(&app.name, false, true, None);
+            emit_cancelled_install(&app_handle, &app.id);
+            return Err(InstallFailureDto {
+                message: "Скачивание отменено".to_string(),
+                fallback_tag: None,
+                fallback_version: None,
+                cancelled: true,
+            });
+        }
         Err(InstallPipelineError::Final(msg)) => {
+            tray_state.record_task_outcome(&app.name, false, false, None);
             emit_failed_install(&app_handle, &app.id, msg.clone(), None, None);
             return Err(InstallFailureDto {
                 message: msg,
                 fallback_tag: None,
                 fallback_version: None,
+                cancelled: false,
             });
         }
         Err(InstallPipelineError::GithubAssetMissing {
@@ -306,6 +331,7 @@ pub async fn install_or_update_app(
                     message,
                     fallback_tag: None,
                     fallback_version: None,
+                    cancelled: false,
                 }
             } else {
                 build_github_fallback_failure(
@@ -316,6 +342,7 @@ pub async fn install_or_update_app(
                 )
                 .await
             };
+            tray_state.record_task_outcome(&app.name, false, false, None);
             emit_failed_install(
                 &app_handle,
                 &app.id,
@@ -333,9 +360,39 @@ pub async fn install_or_update_app(
             message: msg,
             fallback_tag: None,
             fallback_version: None,
+            cancelled: false,
         })?;
     let presence = resolve_presence(&app, &snapshot);
-    Ok(build_checked_dto(&app, presence, Ok((tag.clone(), tag))))
+    let dto = build_checked_dto(&app, presence, Ok((tag.clone(), tag)));
+    let version_suffix = dto
+        .installed_version
+        .as_deref()
+        .or(dto.latest_version.as_deref())
+        .map(|v| format!(" {v}"))
+        .unwrap_or_default();
+    tray_state.record_task_outcome(
+        &app.name,
+        true,
+        false,
+        Some(format!("{}{version_suffix}", app.name)),
+    );
+    Ok(dto)
+}
+
+fn emit_cancelled_install(app_handle: &tauri::AppHandle, app_id: &str) {
+    emit_progress(
+        app_handle,
+        InstallProgressEvent {
+            app_id: app_id.to_string(),
+            stage: InstallStage::Cancelled,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: None,
+            message: Some("Скачивание отменено".to_string()),
+            fallback_tag: None,
+            fallback_version: None,
+        },
+    );
 }
 
 fn emit_failed_install(
@@ -376,6 +433,7 @@ async fn build_github_fallback_failure(
             message: original_message.to_string(),
             fallback_tag: None,
             fallback_version: None,
+            cancelled: false,
         };
     };
 
@@ -405,6 +463,7 @@ async fn build_github_fallback_failure(
                 message,
                 fallback_tag: Some(tag),
                 fallback_version: Some(version),
+                cancelled: false,
             }
         }
         Ok(FallbackDecision::NotNewer(reason)) => {
@@ -416,12 +475,14 @@ async fn build_github_fallback_failure(
                 message: reason,
                 fallback_tag: None,
                 fallback_version: None,
+                cancelled: false,
             }
         }
         Ok(FallbackDecision::NoneFound) => InstallFailureDto {
             message: original_message.to_string(),
             fallback_tag: None,
             fallback_version: None,
+            cancelled: false,
         },
         Err(api_err) => {
             logger::log_line(&format!(
@@ -432,6 +493,7 @@ async fn build_github_fallback_failure(
                 message: original_message.to_string(),
                 fallback_tag: None,
                 fallback_version: None,
+                cancelled: false,
             }
         }
     }
@@ -453,14 +515,27 @@ pub async fn uninstall_app(
     app_id: String,
     known_tag: Option<String>,
     install_lock: tauri::State<'_, InstallLock>,
+    tray_state: tauri::State<'_, TrayRuntimeState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AppStatusDto, String> {
     let app = find_app_config(&app_id)?;
+    let _op_guard = ActiveOpGuard::start(&app_handle, tray_state.inner());
     let _queue_guard = install_lock.0.lock().await;
+
+    update_tray_activity_tooltip(
+        &app_handle,
+        Some(format!("удаление {}…", app.name)),
+    );
 
     let result = execute_uninstall(&app, &app_handle).await;
     match &result {
         Ok(()) => {
+            tray_state.record_task_outcome(
+                &app.name,
+                true,
+                false,
+                Some(format!("удаление {}", app.name)),
+            );
             emit_progress(
                 &app_handle,
                 InstallProgressEvent {
@@ -483,6 +558,7 @@ pub async fn uninstall_app(
             }
         }
         Err(err) => {
+            tray_state.record_task_outcome(&app.name, false, false, None);
             emit_progress(
                 &app_handle,
                 InstallProgressEvent {
@@ -630,6 +706,98 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || launch_url_in_default_browser(&clean_url))
         .await
         .map_err(|err| format!("Сбой запуска браузера: {err}"))?
+}
+
+/// Отменяет активное скачивание программы (возвращает `false`, если загрузка уже перешла в установку или завершена).
+#[tauri::command]
+pub fn cancel_download(
+    app_id: String,
+    cancel_registry: tauri::State<'_, DownloadCancelRegistry>,
+) -> bool {
+    let cancelled = cancel_registry.cancel(&app_id);
+    if cancelled {
+        logger::log_line(&format!("Запрошена отмена скачивания для \"{app_id}\""));
+    }
+    cancelled
+}
+
+/// Отменяет все текущие активные загрузки (например, при остановке очереди «Обновить всё»).
+#[tauri::command]
+pub async fn cancel_all_downloads(
+    cancel_registry: tauri::State<'_, DownloadCancelRegistry>,
+) -> Result<(), String> {
+    cancel_registry
+        .cancel_all_and_wait(Duration::from_millis(800))
+        .await;
+    Ok(())
+}
+
+/// Отмечает начало пакетной очереди задач на фронтенде, чтобы фон в трее не считался завершённым между элементами очереди.
+#[tauri::command]
+pub fn begin_task_batch(tray_state: tauri::State<'_, TrayRuntimeState>) {
+    tray_state.begin_task_batch();
+}
+
+/// Отмечает завершение пакетной очереди и при скрытом в трей окне отправляет итоговое уведомление (и выполняет автовыход при включённой опции).
+#[tauri::command]
+pub async fn finish_task_batch(
+    app_handle: tauri::AppHandle,
+    tray_state: tauri::State<'_, TrayRuntimeState>,
+) -> Result<(), String> {
+    tray_state.finish_task_batch();
+    crate::tray::maybe_handle_tray_completion(&app_handle).await;
+    Ok(())
+}
+
+/// Возвращает текущие пользовательские настройки из памяти/диска.
+#[tauri::command]
+pub fn get_app_settings(settings_state: tauri::State<'_, SettingsState>) -> AppSettings {
+    settings_state.snapshot()
+}
+
+/// Сохраняет пользовательские настройки атомарно в `%LOCALAPPDATA%\Obnovshik\settings.json`.
+#[tauri::command]
+pub async fn save_app_settings(
+    settings: AppSettings,
+    settings_state: tauri::State<'_, SettingsState>,
+) -> Result<AppSettings, String> {
+    settings_state.save_and_update(settings)
+}
+
+/// Проверяет наличие новой версии самого «Обновщика» на GitHub Releases (`qpwqp069-sys/Obnovshik`).
+#[tauri::command]
+pub async fn check_self_update(
+    clients: tauri::State<'_, HttpClients>,
+    app_handle: tauri::AppHandle,
+) -> Result<SelfUpdateCheckDto, String> {
+    check_self_update_status(&clients.download, &app_handle).await
+}
+
+/// Скачивает `*Setup*.exe` новой версии в `%TEMP%`, запускает мастер обновления и закрывает текущий процесс.
+#[tauri::command]
+pub async fn start_self_update(
+    clients: tauri::State<'_, HttpClients>,
+    self_lock: tauri::State<'_, SelfUpdateLock>,
+    cancel_registry: tauri::State<'_, DownloadCancelRegistry>,
+    app_handle: tauri::AppHandle,
+) -> Result<bool, String> {
+    download_and_launch_self_update(
+        &clients.download,
+        self_lock.inner(),
+        cancel_registry.inner(),
+        &app_handle,
+    )
+    .await
+}
+
+/// Отменяет текущее скачивание самообновления.
+#[tauri::command]
+pub fn cancel_self_update(cancel_registry: tauri::State<'_, DownloadCancelRegistry>) -> bool {
+    let cancelled = cancel_registry.cancel(SELF_UPDATE_CANCEL_KEY);
+    if cancelled {
+        logger::log_line("Запрошена отмена скачивания самообновления Обновщика");
+    }
+    cancelled
 }
 
 pub fn validate_external_https_url(raw_url: &str) -> Result<String, String> {
