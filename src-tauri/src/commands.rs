@@ -1,4 +1,4 @@
-use crate::config::{find_app_config, load_apps_config, AppConfig, InstallMode, SourceConfig};
+use crate::config::{find_app_config, load_visible_apps, AppConfig, InstallMode, SourceConfig};
 use crate::downloads_state::{
     open_app_download_in_folder, remove_downloaded_app, scan_downloaded_apps, DownloadedAppRecord,
 };
@@ -13,7 +13,7 @@ use crate::registry::{scan_installed_apps_cancellable, InstalledAppInfo};
 use crate::self_update::{
     check_self_update_status, download_and_launch_self_update, SelfUpdateCheckDto, SelfUpdateLock,
 };
-use crate::settings::{AppSettings, SettingsState};
+use crate::settings::{AppSettings, PromoRedeemResult, SettingsState};
 use crate::sources::{check_latest_version, fetch_release_notes, ReleaseNotesResult};
 use crate::tray::{update_tray_activity_tooltip, ActiveOpGuard, TrayRuntimeState};
 use crate::uninstaller::run_registry_uninstall;
@@ -125,16 +125,20 @@ pub struct AppStatusDto {
     pub download_file_path: Option<String>,
     pub status: UpdateStatus,
     pub error_message: Option<String>,
+    pub is_secret: bool,
 }
 
 /// Быстрое чтение конфигурации, локального реестра и `downloads_state.json` без сетевых запросов.
 #[tauri::command]
-pub async fn get_apps_status() -> Result<Vec<AppStatusDto>, String> {
+pub async fn get_apps_status(
+    settings_state: tauri::State<'_, SettingsState>,
+) -> Result<Vec<AppStatusDto>, String> {
+    let include_secret = settings_state.is_secret_unlocked();
     let handle = tokio::spawn(async move {
         let started = Instant::now();
         logger::log_line("Команда get_apps_status: старт");
 
-        let apps = load_apps_config()?;
+        let apps = load_visible_apps(include_secret)?;
         let snapshot = collect_local_snapshot(&apps).await?;
 
         let result: Vec<AppStatusDto> = apps
@@ -168,12 +172,16 @@ pub async fn get_apps_status() -> Result<Vec<AppStatusDto>, String> {
 
 /// Сканирует локальное состояние и параллельно проверяет последние версии на GitHub и сайтах.
 #[tauri::command]
-pub async fn check_updates(clients: tauri::State<'_, HttpClients>) -> Result<Vec<AppStatusDto>, String> {
+pub async fn check_updates(
+    clients: tauri::State<'_, HttpClients>,
+    settings_state: tauri::State<'_, SettingsState>,
+) -> Result<Vec<AppStatusDto>, String> {
     let head_client = clients.head.clone();
     let download_client = clients.download.clone();
+    let include_secret = settings_state.is_secret_unlocked();
 
     let handle = tokio::spawn(async move {
-        let apps = load_apps_config()?;
+        let apps = load_visible_apps(include_secret)?;
         let snapshot = collect_local_snapshot(&apps).await?;
 
         let mut join_set = JoinSet::new();
@@ -233,8 +241,11 @@ pub async fn check_updates(clients: tauri::State<'_, HttpClients>) -> Result<Vec
 
 /// Проверяет, запущен ли процесс указанной программы.
 #[tauri::command]
-pub async fn check_process_running(app_id: String) -> Result<bool, String> {
-    let app = find_app_config(&app_id)?;
+pub async fn check_process_running(
+    app_id: String,
+    settings_state: tauri::State<'_, SettingsState>,
+) -> Result<bool, String> {
+    let app = find_app_config(&app_id, settings_state.is_secret_unlocked())?;
     let process_name = app.process_name;
     if process_name.trim().is_empty() {
         return Ok(false);
@@ -247,8 +258,11 @@ pub async fn check_process_running(app_id: String) -> Result<bool, String> {
 
 /// Принудительно завершает процесс указанной программы перед установкой или удалением.
 #[tauri::command]
-pub async fn close_process(app_id: String) -> Result<(), String> {
-    let app = find_app_config(&app_id)?;
+pub async fn close_process(
+    app_id: String,
+    settings_state: tauri::State<'_, SettingsState>,
+) -> Result<(), String> {
+    let app = find_app_config(&app_id, settings_state.is_secret_unlocked())?;
     terminate_process(&app.process_name).await
 }
 
@@ -272,14 +286,17 @@ pub async fn install_or_update_app(
     clients: tauri::State<'_, HttpClients>,
     install_lock: tauri::State<'_, InstallLock>,
     cancel_registry: tauri::State<'_, DownloadCancelRegistry>,
+    settings_state: tauri::State<'_, SettingsState>,
     tray_state: tauri::State<'_, TrayRuntimeState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AppStatusDto, InstallFailureDto> {
-    let app = find_app_config(&app_id).map_err(|msg| InstallFailureDto {
-        message: msg,
-        fallback_tag: None,
-        fallback_version: None,
-        cancelled: false,
+    let app = find_app_config(&app_id, settings_state.is_secret_unlocked()).map_err(|msg| {
+        InstallFailureDto {
+            message: msg,
+            fallback_tag: None,
+            fallback_version: None,
+            cancelled: false,
+        }
     })?;
 
     let _op_guard = ActiveOpGuard::start(&app_handle, tray_state.inner());
@@ -515,10 +532,11 @@ pub async fn uninstall_app(
     app_id: String,
     known_tag: Option<String>,
     install_lock: tauri::State<'_, InstallLock>,
+    settings_state: tauri::State<'_, SettingsState>,
     tray_state: tauri::State<'_, TrayRuntimeState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AppStatusDto, String> {
-    let app = find_app_config(&app_id)?;
+    let app = find_app_config(&app_id, settings_state.is_secret_unlocked())?;
     let _op_guard = ActiveOpGuard::start(&app_handle, tray_state.inner());
     let _queue_guard = install_lock.0.lock().await;
 
@@ -667,6 +685,7 @@ pub async fn get_release_notes(
     known_version: Option<String>,
     clients: tauri::State<'_, HttpClients>,
     cache: tauri::State<'_, ReleaseNotesCache>,
+    settings_state: tauri::State<'_, SettingsState>,
 ) -> Result<ReleaseNotesResult, String> {
     let primary_key =
         build_release_notes_cache_key(&app_id, known_tag.as_deref(), known_version.as_deref());
@@ -674,7 +693,7 @@ pub async fn get_release_notes(
         return Ok(cached);
     }
 
-    let app = find_app_config(&app_id)?;
+    let app = find_app_config(&app_id, settings_state.is_secret_unlocked())?;
     let notes = fetch_release_notes(
         &clients.head,
         &clients.download,
@@ -762,6 +781,25 @@ pub async fn save_app_settings(
     settings_state: tauri::State<'_, SettingsState>,
 ) -> Result<AppSettings, String> {
     settings_state.save_and_update(settings)
+}
+
+/// Активирует праздничный промокод, сохраняет в `settings.json` и возвращает статус активации.
+#[tauri::command]
+pub async fn redeem_promo_code(
+    code: String,
+    settings_state: tauri::State<'_, SettingsState>,
+) -> Result<PromoRedeemResult, String> {
+    let result = settings_state.redeem_promo(&code)?;
+    logger::log_line(&format!("Попытка активации промокода: {:?}", result.status));
+    Ok(result)
+}
+
+/// Отмечает в настройках, что приветственное сообщение вкладки «Секретное» уже просмотрено.
+#[tauri::command]
+pub async fn mark_secret_notice_seen(
+    settings_state: tauri::State<'_, SettingsState>,
+) -> Result<AppSettings, String> {
+    settings_state.mark_secret_notice_seen()
 }
 
 /// Проверяет наличие новой версии самого «Обновщика» на GitHub Releases (`qpwqp069-sys/Obnovshik`).
@@ -1013,6 +1051,7 @@ fn build_local_dto(app: &AppConfig, presence: LocalAppPresence) -> AppStatusDto 
         download_file_path,
         status,
         error_message: None,
+        is_secret: app.is_secret,
     }
 }
 
@@ -1120,6 +1159,7 @@ mod tests {
             install_mode: None,
             homepage_url: None,
             source: None,
+            is_secret: false,
         };
 
         let presence = LocalAppPresence::InstalledRegistry {

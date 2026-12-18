@@ -93,6 +93,8 @@ pub struct AppConfig {
     pub homepage_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceConfig>,
+    #[serde(default)]
+    pub is_secret: bool,
 }
 
 impl AppConfig {
@@ -227,12 +229,133 @@ pub fn load_apps_config() -> Result<Vec<AppConfig>, String> {
     Ok(apps)
 }
 
-/// Находит конфигурацию конкретной программы по её `id`.
-pub fn find_app_config(app_id: &str) -> Result<AppConfig, String> {
-    let apps = load_apps_config()?;
+/// Находит конфигурацию конкретной программы по её `id` (с учётом секретного каталога при `include_secret = true`).
+pub fn find_app_config(app_id: &str, include_secret: bool) -> Result<AppConfig, String> {
+    let apps = load_visible_apps(include_secret)?;
     apps.into_iter()
         .find(|app| app.id == app_id)
-        .ok_or_else(|| format!("Программа с идентификатором \"{app_id}\" не найдена в apps.json"))
+        .ok_or_else(|| format!("Программа с идентификатором \"{app_id}\" не найдена в каталоге"))
+}
+
+/// Загружает основной каталог программ и (при разблокированном промокоде) встроенный секретный каталог.
+pub fn load_visible_apps(include_secret: bool) -> Result<Vec<AppConfig>, String> {
+    let mut apps = load_apps_config()?;
+    if include_secret {
+        apps.extend(load_secret_apps_config()?);
+    }
+    Ok(apps)
+}
+
+/// Встроенный секретный каталог (зашит строго в Rust-коде, не попадает во внешний `apps.json`).
+pub fn load_secret_apps_config() -> Result<Vec<AppConfig>, String> {
+    let mut secret_apps = build_secret_catalog();
+    let mut seen_ids = HashSet::with_capacity(secret_apps.len());
+    for (idx, app) in secret_apps.iter_mut().enumerate() {
+        app.is_secret = true;
+        validate_and_normalize_app(idx + 1, app, &mut seen_ids)?;
+    }
+    Ok(secret_apps)
+}
+
+fn make_secret_github_app(
+    id: &str,
+    name: &str,
+    category: &str,
+    description: &str,
+    registry_patterns: &[&str],
+    process_name: &str,
+    repo: &str,
+    installer_mask: &str,
+    install_mode: InstallMode,
+) -> AppConfig {
+    AppConfig {
+        id: id.to_string(),
+        name: name.to_string(),
+        category: category.to_string(),
+        description: description.to_string(),
+        registry_patterns: registry_patterns.iter().map(|s| (*s).to_string()).collect(),
+        registry_pattern: None,
+        process_name: process_name.to_string(),
+        repo: Some(repo.to_string()),
+        installer_mask: installer_mask.to_string(),
+        installer_exclude: Vec::new(),
+        silent_args: Vec::new(),
+        install_mode: Some(install_mode),
+        homepage_url: None,
+        source: None,
+        is_secret: true,
+    }
+}
+
+fn build_secret_catalog() -> Vec<AppConfig> {
+    vec![
+        make_secret_github_app(
+            "secret-derevnya-za-1-rubl",
+            "Деревня за 1 рубль",
+            "Игры",
+            "Секретная авторская игра в честь 1 000 просмотров",
+            &[],
+            "DerevnyaZa1Rubl.exe",
+            "qpwqp069-sys/DerevnyaZa1Rubl",
+            "DerevnyaZa1Rubl*.exe",
+            InstallMode::Download,
+        ),
+        make_secret_github_app(
+            "secret-osu-lazer",
+            "osu!lazer",
+            "Игры",
+            "Опенсорсная ритм-игра",
+            &["osu!*", "osu!(lazer)*", "osulazer*"],
+            "osu!.exe",
+            "ppy/osu",
+            "install.exe",
+            InstallMode::Interactive,
+        ),
+        make_secret_github_app(
+            "secret-lively-wallpaper",
+            "Lively Wallpaper",
+            "Утилиты",
+            "Бесплатные живые обои для рабочего стола Windows",
+            &["Lively Wallpaper*"],
+            "Lively.exe",
+            "lively-community/lively",
+            "lively_setup_*.exe",
+            InstallMode::Interactive,
+        ),
+        make_secret_github_app(
+            "secret-supertuxkart",
+            "SuperTuxKart",
+            "Игры",
+            "Весёлые 3D-гонки в стиле Mario Kart",
+            &["SuperTuxKart*"],
+            "supertuxkart.exe",
+            "supertuxkart/stk-code",
+            "SuperTuxKart-*-installer-x86_64.exe",
+            InstallMode::Interactive,
+        ),
+        make_secret_github_app(
+            "secret-luanti",
+            "Luanti (Minetest)",
+            "Игры",
+            "Открытая воксельная песочница с поддержкой модов",
+            &["Luanti*", "Minetest*"],
+            "luanti.exe",
+            "luanti-org/luanti",
+            "luanti-*.exe",
+            InstallMode::Interactive,
+        ),
+        make_secret_github_app(
+            "secret-openra",
+            "OpenRA",
+            "Игры",
+            "Классические стратегии Red Alert, C&C и Dune 2000 на современном движке",
+            &["OpenRA*"],
+            "OpenRA.exe",
+            "OpenRA/OpenRA",
+            "OpenRA-release-*-x64.exe",
+            InstallMode::Interactive,
+        ),
+    ]
 }
 
 fn read_external_apps_json() -> Result<Option<(PathBuf, String)>, String> {
@@ -938,6 +1061,60 @@ mod tests {
         let apps = parse_and_validate_apps(&raw)?;
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].id, "demo");
+        Ok(())
+    }
+
+    #[test]
+    fn secret_catalog_is_valid_isolated_and_non_overlapping() -> Result<(), String> {
+        let regular = parse_and_validate_apps(EMBEDDED_APPS_JSON)?;
+        let secret = load_secret_apps_config()?;
+
+        assert_eq!(secret.len(), 6);
+        assert!(regular.iter().all(|a| !a.is_secret));
+        assert!(secret.iter().all(|a| a.is_secret));
+
+        let regular_ids: HashSet<&str> = regular.iter().map(|a| a.id.as_str()).collect();
+        let regular_repos: HashSet<String> = regular
+            .iter()
+            .filter_map(|a| a.repo.as_deref().map(|r| r.to_ascii_lowercase()))
+            .collect();
+
+        for app in &secret {
+            assert!(
+                !regular_ids.contains(app.id.as_str()),
+                "duplicate secret id: {}",
+                app.id
+            );
+            if let Some(repo) = app.repo.as_deref() {
+                assert!(
+                    !regular_repos.contains(&repo.to_ascii_lowercase()),
+                    "duplicate secret repo: {repo}"
+                );
+            }
+            assert!(app.resolve_homepage_url().starts_with("https://github.com/"));
+        }
+
+        // Проверяем реальные имена ассетов секретных приложений.
+        let derevnya = &secret[0];
+        assert_eq!(derevnya.effective_install_mode(), InstallMode::Download);
+        assert!(matches_asset_mask(&derevnya.installer_mask, &derevnya.installer_exclude, "DerevnyaZa1Rubl.exe"));
+
+        let osu = &secret[1];
+        assert_eq!(osu.effective_install_mode(), InstallMode::Interactive);
+        assert!(matches_asset_mask(&osu.installer_mask, &osu.installer_exclude, "install.exe"));
+
+        let lively = &secret[2];
+        assert!(matches_asset_mask(&lively.installer_mask, &lively.installer_exclude, "lively_setup_x86_full_v2210.exe"));
+
+        let stk = &secret[3];
+        assert!(matches_asset_mask(&stk.installer_mask, &stk.installer_exclude, "SuperTuxKart-1.5-installer-x86_64.exe"));
+
+        let luanti = &secret[4];
+        assert!(matches_asset_mask(&luanti.installer_mask, &luanti.installer_exclude, "luanti-5.18.1.exe"));
+
+        let openra = &secret[5];
+        assert!(matches_asset_mask(&openra.installer_mask, &openra.installer_exclude, "OpenRA-release-20250330-x64.exe"));
+
         Ok(())
     }
 }

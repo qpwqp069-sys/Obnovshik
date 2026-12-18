@@ -26,6 +26,7 @@ export interface AppStatusDto {
   download_file_path: string | null;
   status: UpdateStatus;
   error_message: string | null;
+  is_secret: boolean;
 }
 
 export type InstallStage =
@@ -66,7 +67,7 @@ export interface AppTaskState {
   fallbackVersion: string | null;
 }
 
-export type FilterTab = "all" | "installed" | "updates";
+export type FilterTab = "all" | "installed" | "updates" | "secret";
 
 export type ToastVariant = "success" | "neutral";
 
@@ -84,6 +85,16 @@ export interface AppSettings {
   auto_check_updates: boolean;
   close_behavior: CloseBehavior;
   tray_completion_behavior: TrayCompletionBehavior;
+  activated_promos: string[];
+  secret_notice_seen: boolean;
+}
+
+export type PromoRedeemStatus = "activated" | "already_activated" | "invalid";
+
+export interface PromoRedeemResult {
+  status: PromoRedeemStatus;
+  message: string;
+  settings: AppSettings;
 }
 
 export interface SelfUpdateCheckDto {

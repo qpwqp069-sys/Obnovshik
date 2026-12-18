@@ -6,6 +6,8 @@ import {
   ArrowDownToLine,
   Download,
   FileText,
+  Gift,
+  Info,
   RefreshCw,
   RotateCcw,
   Search,
@@ -19,6 +21,7 @@ import {
   ProcessConfirmDialog,
   type ProcessActionKind,
 } from "./components/ProcessConfirmDialog";
+import { SecretNoticeModal } from "./components/SecretNoticeModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { ToastStack } from "./components/ToastStack";
 import type {
@@ -29,6 +32,8 @@ import type {
   FilterTab,
   InstallFailurePayload,
   InstallProgressEvent,
+  PromoRedeemResult,
+  PromoRedeemStatus,
   ReleaseNotesDto,
   ReleaseNotesState,
   SelfUpdateCheckDto,
@@ -83,7 +88,11 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   auto_check_updates: true,
   close_behavior: "exit",
   tray_completion_behavior: "notify_only",
+  activated_promos: [],
+  secret_notice_seen: false,
 };
+
+const PROMO_1K_VIEWS = "1кпросмотров";
 
 interface PendingProcessPrompt {
   app: AppStatusDto;
@@ -131,21 +140,22 @@ function formatSummary(
   if (isQueueRunning) {
     return "Выполняется операция с программами…";
   }
-  if (apps.length === 0) {
+  const regularApps = apps.filter((a) => !a.is_secret);
+  if (regularApps.length === 0) {
     return hasError ? "Ошибка сканирования реестра" : "Нет отслеживаемых программ";
   }
 
-  const installedCount = apps.filter((a) => a.status !== "not_installed").length;
+  const installedCount = regularApps.filter((a) => a.status !== "not_installed").length;
   if (!hasChecked) {
-    return `Программ в каталоге: ${apps.length} · Установлено: ${installedCount}`;
+    return `Программ в каталоге: ${regularApps.length} · Установлено: ${installedCount}`;
   }
 
-  const updatesCount = apps.filter((a) => a.status === "update_available").length;
+  const updatesCount = regularApps.filter((a) => a.status === "update_available").length;
   if (updatesCount > 0) {
     return `Доступно обновлений: ${updatesCount}`;
   }
 
-  const errorsCount = apps.filter((a) => a.status === "error").length;
+  const errorsCount = regularApps.filter((a) => a.status === "error").length;
   if (errorsCount > 0) {
     return `Проверка завершена с ошибками: ${errorsCount}`;
   }
@@ -171,11 +181,15 @@ export function App() {
   const [processCloseError, setProcessCloseError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const [appVersion, setAppVersion] = useState("1.4.0");
+  const [appVersion, setAppVersion] = useState("1.4.1");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [isSubmittingPromo, setIsSubmittingPromo] = useState(false);
+  const [promoStatus, setPromoStatus] = useState<PromoRedeemStatus | null>(null);
+  const [promoMessage, setPromoMessage] = useState<string | null>(null);
+  const [isSecretNoticeOpen, setIsSecretNoticeOpen] = useState(false);
   const [selfUpdateInfo, setSelfUpdateInfo] = useState<SelfUpdateCheckDto | null>(null);
   const [isCheckingSelfUpdate, setIsCheckingSelfUpdate] = useState(false);
   const [selfUpdateError, setSelfUpdateError] = useState<string | null>(null);
@@ -720,15 +734,74 @@ export function App() {
       return;
     }
     const updatableIds = apps
-      .filter((app) => app.status === "update_available")
+      .filter((app) => !app.is_secret && app.status === "update_available")
       .map((app) => app.id);
     if (updatableIds.length > 0) {
       enqueueApps(updatableIds, true);
     }
   };
 
+  const isSecretUnlocked = useMemo(
+    () =>
+      settings.activated_promos.some(
+        (code) => code.trim().toLowerCase() === PROMO_1K_VIEWS
+      ),
+    [settings.activated_promos]
+  );
+
+  useEffect(() => {
+    if (activeTab === "secret" && isSecretUnlocked && !settings.secret_notice_seen) {
+      setIsSecretNoticeOpen(true);
+    }
+  }, [activeTab, isSecretUnlocked, settings.secret_notice_seen]);
+
+  const handleRedeemPromo = async (rawCode: string) => {
+    if (isSubmittingPromo) {
+      return;
+    }
+    setIsSubmittingPromo(true);
+    try {
+      const result = await invoke<PromoRedeemResult>("redeem_promo_code", {
+        code: rawCode,
+      });
+      setSettings(result.settings);
+      setPromoStatus(result.status);
+      setPromoMessage(result.message);
+
+      if (result.status === "activated") {
+        if (hasChecked && !isChecking && !isInitialLoading && !isQueueRunning) {
+          void handleCheckUpdates();
+        } else if (!isInitialLoading) {
+          void loadLocalStatus();
+        }
+      }
+    } catch (err) {
+      setPromoStatus("invalid");
+      setPromoMessage(
+        typeof err === "string" ? err : "Не удалось проверить промокод"
+      );
+    } finally {
+      setIsSubmittingPromo(false);
+    }
+  };
+
+  const handleAcknowledgeSecretNotice = useCallback(async () => {
+    setIsSecretNoticeOpen(false);
+    if (!settings.secret_notice_seen) {
+      setSettings((prev) => ({ ...prev, secret_notice_seen: true }));
+      try {
+        const updated = await invoke<AppSettings>("mark_secret_notice_seen");
+        setSettings(updated);
+      } catch {
+        // Не блокируем интерфейс, если запись флага на диск не удалась.
+      }
+    }
+  }, [settings.secret_notice_seen]);
+
   const handleOpenSettings = () => {
     setSettingsError(null);
+    setPromoStatus(null);
+    setPromoMessage(null);
     setIsSettingsOpen(true);
   };
 
@@ -1127,24 +1200,41 @@ export function App() {
   );
 
   const counts = useMemo(() => {
-    const installed = apps.filter((a) => a.status !== "not_installed").length;
-    const updates = apps.filter((a) => a.status === "update_available").length;
+    const regularApps = apps.filter((a) => !a.is_secret);
+    const secretApps = apps.filter((a) => a.is_secret);
     return {
-      all: apps.length,
-      installed,
-      updates,
+      all: regularApps.length,
+      installed: regularApps.filter((a) => a.status !== "not_installed").length,
+      updates: regularApps.filter((a) => a.status === "update_available").length,
+      secret: secretApps.length,
     };
   }, [apps]);
+
+  const visibleTabs = useMemo(() => {
+    if (!isSecretUnlocked) {
+      return FILTER_TABS;
+    }
+    return [...FILTER_TABS, { id: "secret" as FilterTab, label: "Секретное" }];
+  }, [isSecretUnlocked]);
 
   const filteredApps = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
 
     return apps.filter((app) => {
-      if (activeTab === "installed" && app.status === "not_installed") {
-        return false;
-      }
-      if (activeTab === "updates" && app.status !== "update_available") {
-        return false;
+      if (activeTab === "secret") {
+        if (!app.is_secret) {
+          return false;
+        }
+      } else {
+        if (app.is_secret) {
+          return false;
+        }
+        if (activeTab === "installed" && app.status === "not_installed") {
+          return false;
+        }
+        if (activeTab === "updates" && app.status !== "update_available") {
+          return false;
+        }
       }
       if (!query) {
         return true;
@@ -1165,20 +1255,22 @@ export function App() {
   ) => {
     let nextIndex: number | null = null;
     if (event.key === "ArrowRight") {
-      nextIndex = (index + 1) % FILTER_TABS.length;
+      nextIndex = (index + 1) % visibleTabs.length;
     } else if (event.key === "ArrowLeft") {
-      nextIndex = (index - 1 + FILTER_TABS.length) % FILTER_TABS.length;
+      nextIndex = (index - 1 + visibleTabs.length) % visibleTabs.length;
     } else if (event.key === "Home") {
       nextIndex = 0;
     } else if (event.key === "End") {
-      nextIndex = FILTER_TABS.length - 1;
+      nextIndex = visibleTabs.length - 1;
     }
 
     if (nextIndex !== null) {
       event.preventDefault();
-      const targetTab = FILTER_TABS[nextIndex];
+      const targetTab = visibleTabs[nextIndex];
       setActiveTab(targetTab.id);
-      tabRefs.current[nextIndex]?.focus();
+      const nextBtn = tabRefs.current[nextIndex];
+      nextBtn?.focus();
+      nextBtn?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
   };
 
@@ -1269,7 +1361,7 @@ export function App() {
           aria-label="Фильтр программ"
           className="flex min-w-0 items-center gap-1 overflow-x-auto border-b border-[#2c2c2c] sm:border-b-0"
         >
-          {FILTER_TABS.map((tab, index) => {
+          {visibleTabs.map((tab, index) => {
             const selected = activeTab === tab.id;
             return (
               <button
@@ -1282,7 +1374,13 @@ export function App() {
                 id={`tab-${tab.id}`}
                 aria-selected={selected}
                 tabIndex={selected ? 0 : -1}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  tabRefs.current[index]?.scrollIntoView({
+                    block: "nearest",
+                    inline: "nearest",
+                  });
+                }}
                 onKeyDown={(e) => handleTabKeyDown(e, index)}
                 className={`win-tab shrink-0 cursor-pointer px-3 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
                   selected
@@ -1371,7 +1469,28 @@ export function App() {
           </div>
         )}
 
-        <div role="tabpanel" aria-labelledby={`tab-${activeTab}`}>
+        <div role="tabpanel" aria-labelledby={`tab-${activeTab}`} className="space-y-3">
+          {activeTab === "secret" && isSecretUnlocked && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#2a5e78]/80 bg-[#152d3a]/55 px-3.5 py-2.5 text-xs text-[#d6efff]">
+              <div className="flex min-w-0 items-center gap-2">
+                <Gift className="h-4 w-4 shrink-0 text-[#60cdff]" aria-hidden="true" />
+                <span className="truncate font-medium">
+                  Секретный раздел в честь 1 000 просмотров
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setIsSecretNoticeOpen(true)}
+                aria-label="О разделе — открыть приветственное сообщение"
+                className="win-btn inline-flex min-h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-[#2a5e78] bg-[#1b3a4a] px-2.5 py-1 text-[11px] font-medium text-[#d6efff] transition-colors hover:bg-[#22485c]"
+              >
+                <Info className="h-3.5 w-3.5 shrink-0 text-[#60cdff]" aria-hidden="true" />
+                <span>О разделе</span>
+              </button>
+            </div>
+          )}
+
           {isInitialLoading ? (
             <div className="rounded-lg border border-[#383838] bg-[#252525] px-4 py-8 text-center text-sm text-[#a6a6a6]">
               Чтение реестра Windows…
@@ -1461,12 +1580,25 @@ export function App() {
         selfUpdateError={selfUpdateError}
         selfUpdateTask={selfUpdateTask}
         isCancellingSelfUpdate={isCancellingSelfUpdate}
+        isSubmittingPromo={isSubmittingPromo}
+        promoStatus={promoStatus}
+        promoMessage={promoMessage}
         onUpdateSettings={(next) => void handleUpdateSettings(next)}
         onCheckSelfUpdate={() => void runSelfUpdateCheck(false)}
         onStartSelfUpdate={() => void handleStartSelfUpdate()}
         onCancelSelfUpdate={() => void handleCancelSelfUpdate()}
+        onRedeemPromo={(code) => void handleRedeemPromo(code)}
+        onResetPromoFeedback={() => {
+          setPromoStatus(null);
+          setPromoMessage(null);
+        }}
         onOpenExternalUrl={(url) => void handleOpenHomepage(url)}
         onClose={() => setIsSettingsOpen(false)}
+      />
+
+      <SecretNoticeModal
+        isOpen={isSecretNoticeOpen}
+        onAcknowledge={() => void handleAcknowledgeSecretNotice()}
       />
 
       <ProcessConfirmDialog

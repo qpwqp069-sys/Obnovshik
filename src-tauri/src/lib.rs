@@ -187,7 +187,9 @@ pub fn run() {
             commands::save_app_settings,
             commands::check_self_update,
             commands::start_self_update,
-            commands::cancel_self_update
+            commands::cancel_self_update,
+            commands::redeem_promo_code,
+            commands::mark_secret_notice_seen
         ])
         .run(tauri::generate_context!());
 

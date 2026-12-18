@@ -908,6 +908,7 @@ mod tests {
             install_mode: None,
             homepage_url: None,
             source: None,
+            is_secret: false,
         };
 
         let cancel = AtomicBool::new(false);

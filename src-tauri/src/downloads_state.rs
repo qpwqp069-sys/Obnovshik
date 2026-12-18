@@ -536,6 +536,7 @@ mod tests {
                 install_mode: Some(InstallMode::Download),
                 homepage_url: None,
                 source: None,
+                is_secret: false,
             },
             AppConfig {
                 id: "missing-app".to_string(),
@@ -552,6 +553,7 @@ mod tests {
                 install_mode: Some(InstallMode::Download),
                 homepage_url: None,
                 source: None,
+                is_secret: false,
             },
         ];
 

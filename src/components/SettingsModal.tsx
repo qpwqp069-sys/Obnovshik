@@ -3,15 +3,18 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  Gift,
+  Info,
   Loader2,
   RefreshCw,
   Settings,
   X,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type {
   AppSettings,
   CloseBehavior,
+  PromoRedeemStatus,
   SelfUpdateCheckDto,
   SelfUpdateTaskState,
   TrayCompletionBehavior,
@@ -29,10 +32,15 @@ interface SettingsModalProps {
   selfUpdateError: string | null;
   selfUpdateTask: SelfUpdateTaskState | null;
   isCancellingSelfUpdate: boolean;
+  isSubmittingPromo: boolean;
+  promoStatus: PromoRedeemStatus | null;
+  promoMessage: string | null;
   onUpdateSettings: (next: AppSettings) => void;
   onCheckSelfUpdate: () => void;
   onStartSelfUpdate: () => void;
   onCancelSelfUpdate: () => void;
+  onRedeemPromo: (code: string) => void;
+  onResetPromoFeedback: () => void;
   onOpenExternalUrl: (url: string) => void;
   onClose: () => void;
 }
@@ -64,15 +72,24 @@ export function SettingsModal({
   selfUpdateError,
   selfUpdateTask,
   isCancellingSelfUpdate,
+  isSubmittingPromo,
+  promoStatus,
+  promoMessage,
   onUpdateSettings,
   onCheckSelfUpdate,
   onStartSelfUpdate,
   onCancelSelfUpdate,
+  onRedeemPromo,
+  onResetPromoFeedback,
   onOpenExternalUrl,
   onClose,
 }: SettingsModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pressedOutsideRef = useRef(false);
+  const [promoInput, setPromoInput] = useState("");
+  const promoHeadingId = useId();
+  const promoInputId = useId();
+  const promoStatusId = useId();
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -82,6 +99,7 @@ export function SettingsModal({
 
     if (isOpen && !dialog.open) {
       dialog.returnValue = "";
+      setPromoInput("");
       dialog.showModal();
     } else if (!isOpen && dialog.open) {
       dialog.close();
@@ -150,6 +168,14 @@ export function SettingsModal({
       return;
     }
     onUpdateSettings({ ...settings, tray_completion_behavior: value });
+  };
+
+  const handlePromoSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (isSubmittingPromo) {
+      return;
+    }
+    onRedeemPromo(promoInput);
   };
 
   return (
@@ -445,6 +471,97 @@ export function SettingsModal({
                 </label>
               </div>
             </fieldset>
+          </section>
+
+          <section className="space-y-3 rounded-lg border border-[#343434] bg-[#1e1e1e] p-4">
+            <div className="flex items-center gap-2">
+              <Gift className="h-4 w-4 shrink-0 text-[#60cdff]" aria-hidden="true" />
+              <h2 id={promoHeadingId} className="text-sm font-semibold text-[#f3f3f3]">
+                Промокод
+              </h2>
+            </div>
+
+            <form
+              method="POST"
+              aria-labelledby={promoHeadingId}
+              onSubmit={handlePromoSubmit}
+              className="space-y-2.5"
+            >
+              <div className="space-y-1.5">
+                <label
+                  htmlFor={promoInputId}
+                  className="block text-xs font-medium text-[#cfcfcf]"
+                >
+                  Введите промокод
+                </label>
+
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <input
+                    id={promoInputId}
+                    name="promo_code"
+                    type="text"
+                    value={promoInput}
+                    onChange={(e) => {
+                      setPromoInput(e.target.value);
+                      if (promoStatus !== null || promoMessage !== null) {
+                        onResetPromoFeedback();
+                      }
+                    }}
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    enterKeyHint="done"
+                    aria-invalid={promoStatus === "invalid" ? true : undefined}
+                    aria-describedby={promoMessage ? promoStatusId : undefined}
+                    className="h-9 min-w-0 flex-1 rounded-md border border-[#3f3f3f] bg-[#161616] px-3 text-sm text-[#f3f3f3] transition-colors focus:border-[#60cdff]"
+                  />
+
+                  <button
+                    type="submit"
+                    aria-disabled={isSubmittingPromo}
+                    aria-busy={isSubmittingPromo}
+                    className={`win-btn inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-md px-4 text-xs font-medium transition-colors ${
+                      isSubmittingPromo
+                        ? "cursor-default bg-[#2d4a57] text-[#a9cfe0]"
+                        : "cursor-pointer bg-[#60cdff] text-[#001f2b] hover:bg-[#77d4ff] active:bg-[#4cbbe8]"
+                    }`}
+                  >
+                    {isSubmittingPromo && (
+                      <Loader2
+                        className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{isSubmittingPromo ? "Проверка…" : "Активировать"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {promoMessage && (
+                <div
+                  id={promoStatusId}
+                  role="status"
+                  aria-live="polite"
+                  className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed break-words ${
+                    promoStatus === "activated"
+                      ? "border-[#2b6345] bg-[#182820] text-[#7ae0a8]"
+                      : promoStatus === "already_activated"
+                        ? "border-[#2a5e78] bg-[#152d3a] text-[#a9e2ff]"
+                        : "border-[#6b343d] bg-[#3a1f24] text-[#ffb3ba]"
+                  }`}
+                >
+                  {promoStatus === "activated" ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  ) : promoStatus === "already_activated" ? (
+                    <Info className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{promoMessage}</span>
+                </div>
+              )}
+            </form>
           </section>
         </div>
 
