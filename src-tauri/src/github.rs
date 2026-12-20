@@ -241,7 +241,7 @@ pub enum FallbackDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum FetchHttpError {
+pub(crate) enum FetchHttpError {
     HttpStatus { status: u16, message: String },
     Other(String),
 }
@@ -510,7 +510,7 @@ pub fn extract_installer_url_from_html(
             continue;
         }
 
-        let Some(filename) = parsed
+        let Some(raw_filename) = parsed
             .path_segments()
             .and_then(|mut segments| segments.next_back())
             .filter(|name| !name.is_empty())
@@ -518,8 +518,9 @@ pub fn extract_installer_url_from_html(
             continue;
         };
 
-        if matches_asset_mask(installer_mask, installer_exclude, filename) {
-            return Ok((parsed.to_string(), filename.to_string()));
+        let filename = percent_decode_str(raw_filename);
+        if matches_asset_mask(installer_mask, installer_exclude, &filename) {
+            return Ok((parsed.to_string(), filename));
         }
     }
 
@@ -528,25 +529,55 @@ pub fn extract_installer_url_from_html(
     ))
 }
 
+/// Декодирует percent-encoded сегмент URL (например, `%20` → пробел, `%2B` → `+`) с сохранением валидного UTF-8.
+pub fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Загружает описание релиза (Markdown `body` и `html_url`) через GitHub REST API
 /// лениво по запросу для указанного тега (или `/releases/latest`, если тег не задан).
+/// Четвёртый элемент кортежа равен `false`, если запрошенный тег вернул 404 и пришлось
+/// подставить `/releases/latest` (чтобы вызывающий код не кэшировал чужие заметки под старым ключом).
 pub async fn fetch_github_release_notes(
     client: &Client,
     repo: &str,
     known_tag: Option<&str>,
     app_name: &str,
-) -> Result<(String, String, String), String> {
+) -> Result<(String, String, String, bool), String> {
     let clean_tag = known_tag.map(str::trim).filter(|t| !t.is_empty());
     let api_headers = [
         ("Accept", "application/vnd.github+json"),
         ("X-GitHub-Api-Version", "2022-11-28"),
     ];
 
-    let (response, used_tag) = if let Some(tag) = clean_tag {
+    let (response, used_tag, requested_tag_opt) = if let Some(tag) = clean_tag {
         let encoded_tag = encode_url_path_segment(tag);
         let tag_url = format!("https://api.github.com/repos/{repo}/releases/tags/{encoded_tag}");
         let ctx = format!("при загрузке описания релиза {tag} для «{app_name}»");
-        match send_get_checked_with_headers(
+        match send_get_checked_raw(
             client,
             &tag_url,
             &RedirectPolicy::GithubOnly,
@@ -557,10 +588,10 @@ pub async fn fetch_github_release_notes(
         )
         .await
         {
-            Ok(resp) => (resp, tag.to_string()),
-            Err(err) if err.contains("HTTP 404") => {
+            Ok(resp) => (resp, tag.to_string(), Some(tag)),
+            Err(FetchHttpError::HttpStatus { status: 404, .. }) => {
                 let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-                let resp = send_get_checked_with_headers(
+                let resp = send_get_checked_raw(
                     client,
                     &latest_url,
                     &RedirectPolicy::GithubOnly,
@@ -570,14 +601,14 @@ pub async fn fetch_github_release_notes(
                     &api_headers,
                 )
                 .await
-                .map_err(|e| map_github_api_error(e, app_name))?;
-                (resp, tag.to_string())
+                .map_err(|e| map_github_http_error(e, app_name))?;
+                (resp, String::new(), Some(tag))
             }
-            Err(err) => return Err(map_github_api_error(err, app_name)),
+            Err(err) => return Err(map_github_http_error(err, app_name)),
         }
     } else {
         let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let resp = send_get_checked_with_headers(
+        let resp = send_get_checked_raw(
             client,
             &latest_url,
             &RedirectPolicy::GithubOnly,
@@ -587,8 +618,8 @@ pub async fn fetch_github_release_notes(
             &api_headers,
         )
         .await
-        .map_err(|e| map_github_api_error(e, app_name))?;
-        (resp, String::new())
+        .map_err(|e| map_github_http_error(e, app_name))?;
+        (resp, String::new(), None)
     };
 
     let raw_json = tokio::time::timeout(METADATA_TIMEOUT, response.text())
@@ -598,16 +629,19 @@ pub async fn fetch_github_release_notes(
         })?
         .map_err(|err| format!("Не удалось прочитать ответ GitHub API для «{app_name}»: {err}"))?;
 
-    parse_github_release_notes_json(&raw_json, repo, &used_tag, app_name)
+    let (resolved_tag, body, html_url) =
+        parse_github_release_notes_json(&raw_json, repo, &used_tag, app_name)?;
+    let matches_requested = requested_tag_opt
+        .is_none_or(|req| is_same_release_tag(&resolved_tag, req));
+    Ok((resolved_tag, body, html_url, matches_requested))
 }
 
-fn map_github_api_error(err: String, app_name: &str) -> String {
-    if err.contains("HTTP 403") || err.contains("HTTP 429") {
-        format!(
+fn map_github_http_error(err: FetchHttpError, app_name: &str) -> String {
+    match err {
+        FetchHttpError::HttpStatus { status: 403 | 429, .. } => format!(
             "Превышен лимит запросов GitHub API для «{app_name}». Вы можете открыть описание релиза в браузере."
-        )
-    } else {
-        err
+        ),
+        other => other.into_message(),
     }
 }
 
@@ -727,8 +761,8 @@ pub async fn resolve_github_fallback_release(
     ))
 }
 
-/// Выбирает первый стабильный релиз из JSON-массива GitHub API (исключая `draft`, `prerelease`
-/// и провалившийся тег), содержащий файл установщика под заданную маску.
+/// Выбирает стабильный релиз с максимальной версией из JSON-массива GitHub API
+/// (исключая `draft`, `prerelease` и провалившийся тег), содержащий файл установщика под заданную маску.
 pub fn find_fallback_release_from_json(
     raw_json: &str,
     failed_tag: &str,
@@ -741,6 +775,9 @@ pub fn find_fallback_release_from_json(
     let Some(list) = releases.as_array() else {
         return Err("Ответ GitHub API /releases не является массивом".to_string());
     };
+
+    let mut best: Option<(GithubFallbackCandidate, Option<crate::version::NormalizedVersion>)> =
+        None;
 
     for entry in list {
         if entry.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -791,32 +828,46 @@ pub fn find_fallback_release_from_json(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(str::to_string)
                 .or_else(|| {
                     parsed_url
                         .path_segments()
                         .and_then(|mut s| s.next_back())
                         .filter(|s| !s.is_empty())
+                        .map(percent_decode_str)
                 });
 
             asset_name
-                .is_some_and(|name| matches_asset_mask(installer_mask, installer_exclude, name))
+                .is_some_and(|name| matches_asset_mask(installer_mask, installer_exclude, &name))
         });
 
         if has_matching_asset {
-            let clean_version = normalize_version(tag_name)
-                .map(|v| v.clean)
-                .unwrap_or_else(|_| tag_name.to_string());
-            return Ok(Some(GithubFallbackCandidate {
+            let parsed_ver = normalize_version(tag_name).ok();
+            let clean_version = parsed_ver
+                .as_ref()
+                .map(|v| v.clean.clone())
+                .unwrap_or_else(|| tag_name.to_string());
+            let candidate = GithubFallbackCandidate {
                 tag: tag_name.to_string(),
                 clean_version,
-            }));
+            };
+
+            let should_replace = match (&best, &parsed_ver) {
+                (None, _) => true,
+                (Some((_, Some(best_ver))), Some(cand_ver)) => cand_ver > best_ver,
+                (Some((_, None)), Some(_)) => true,
+                (Some(_), None) => false,
+            };
+            if should_replace {
+                best = Some((candidate, parsed_ver));
+            }
         }
     }
 
-    Ok(None)
+    Ok(best.map(|(candidate, _)| candidate))
 }
 
-fn is_same_release_tag(a: &str, b: &str) -> bool {
+pub fn is_same_release_tag(a: &str, b: &str) -> bool {
     let ca = a.trim();
     let cb = b.trim();
     if ca.is_empty() || cb.is_empty() {
@@ -1136,7 +1187,7 @@ async fn send_get_checked_with_headers(
     .map_err(FetchHttpError::into_message)
 }
 
-async fn send_get_checked_raw(
+pub(crate) async fn send_get_checked_raw(
     client: &Client,
     url: &str,
     policy: &RedirectPolicy,
@@ -1377,6 +1428,37 @@ mod tests {
         assert_eq!(tag2, "v1.0");
         assert_eq!(body2, "");
         assert_eq!(url2, "https://github.com/owner/repo/releases/tag/v1.0");
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_percent_encoded_asset_filenames_and_picks_highest_fallback_version() -> Result<(), String> {
+        assert_eq!(percent_decode_str("My%20App%2B1.0.exe"), "My App+1.0.exe");
+        let html = r#"<a href="/owner/repo/releases/download/v1.0/My%20App%2B1.0.exe">dl</a>"#;
+        let (dl_url, file_name) =
+            extract_installer_url_from_html(html, "My App+*.exe", &[], "My App", "v1.0")?;
+        assert_eq!(file_name, "My App+1.0.exe");
+        assert!(dl_url.contains("My%20App%2B1.0.exe"));
+
+        // Имитация бэкпорта LTS v1.9.5, опубликованного позже более нового v2.1.0.
+        let releases_json = r#"[
+          {
+            "tag_name": "v1.9.5",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{ "name": "app-1.9.5-x64.exe", "browser_download_url": "https://github.com/o/r/releases/download/v1.9.5/app-1.9.5-x64.exe" }]
+          },
+          {
+            "tag_name": "v2.1.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{ "name": "app-2.1.0-x64.exe", "browser_download_url": "https://github.com/o/r/releases/download/v2.1.0/app-2.1.0-x64.exe" }]
+          }
+        ]"#;
+        let best = find_fallback_release_from_json(releases_json, "v2.2.0", "app-*-x64.exe", &[])?
+            .expect("should pick highest matching release");
+        assert_eq!(best.tag, "v2.1.0");
+        assert_eq!(best.clean_version, "2.1.0");
         Ok(())
     }
 

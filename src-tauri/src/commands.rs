@@ -1,4 +1,4 @@
-use crate::config::{find_app_config, load_visible_apps, AppConfig, InstallMode, SourceConfig};
+use crate::config::{find_app_config, load_apps_config, AppConfig, InstallMode, SourceConfig};
 use crate::downloads_state::{
     open_app_download_in_folder, remove_downloaded_app, scan_downloaded_apps, DownloadedAppRecord,
 };
@@ -8,12 +8,13 @@ use crate::github::{
 };
 use crate::installer::{download_and_install_sequential, InstallLock, InstallPipelineError};
 use crate::logger::{self, ExportedLogFile};
-use crate::process::{is_process_running, terminate_process};
+use crate::process::{find_running_processes, terminate_processes};
 use crate::registry::{scan_installed_apps_cancellable, InstalledAppInfo};
 use crate::self_update::{
-    check_self_update_status, download_and_launch_self_update, SelfUpdateCheckDto, SelfUpdateLock,
+    check_self_update_status, download_and_launch_self_update, SelfUpdateCache, SelfUpdateCheckDto,
+    SelfUpdateLock,
 };
-use crate::settings::{AppSettings, PromoRedeemResult, SettingsState};
+use crate::settings::{AppSettings, SettingsState};
 use crate::sources::{check_latest_version, fetch_release_notes, ReleaseNotesResult};
 use crate::tray::{update_tray_activity_tooltip, ActiveOpGuard, TrayRuntimeState};
 use crate::uninstaller::run_registry_uninstall;
@@ -30,7 +31,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 const REGISTRY_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
-const UNINSTALL_VERIFY_ATTEMPTS: usize = 20;
+const UNINSTALL_VERIFY_ATTEMPTS: usize = 60;
 const UNINSTALL_VERIFY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Клиенты HTTP для HEAD-запросов без редиректов и управляемого скачивания/чтения фидов.
@@ -125,20 +126,17 @@ pub struct AppStatusDto {
     pub download_file_path: Option<String>,
     pub status: UpdateStatus,
     pub error_message: Option<String>,
-    pub is_secret: bool,
+    pub reboot_required: bool,
 }
 
 /// Быстрое чтение конфигурации, локального реестра и `downloads_state.json` без сетевых запросов.
 #[tauri::command]
-pub async fn get_apps_status(
-    settings_state: tauri::State<'_, SettingsState>,
-) -> Result<Vec<AppStatusDto>, String> {
-    let include_secret = settings_state.is_secret_unlocked();
+pub async fn get_apps_status() -> Result<Vec<AppStatusDto>, String> {
     let handle = tokio::spawn(async move {
         let started = Instant::now();
         logger::log_line("Команда get_apps_status: старт");
 
-        let apps = load_visible_apps(include_secret)?;
+        let apps = load_apps_config()?;
         let snapshot = collect_local_snapshot(&apps).await?;
 
         let result: Vec<AppStatusDto> = apps
@@ -174,14 +172,12 @@ pub async fn get_apps_status(
 #[tauri::command]
 pub async fn check_updates(
     clients: tauri::State<'_, HttpClients>,
-    settings_state: tauri::State<'_, SettingsState>,
 ) -> Result<Vec<AppStatusDto>, String> {
     let head_client = clients.head.clone();
     let download_client = clients.download.clone();
-    let include_secret = settings_state.is_secret_unlocked();
 
     let handle = tokio::spawn(async move {
-        let apps = load_visible_apps(include_secret)?;
+        let apps = load_apps_config()?;
         let snapshot = collect_local_snapshot(&apps).await?;
 
         let mut join_set = JoinSet::new();
@@ -239,31 +235,25 @@ pub async fn check_updates(
     })?
 }
 
-/// Проверяет, запущен ли процесс указанной программы.
+/// Возвращает список запущенных процессов указанной программы (пустой, если ничего не запущено).
 #[tauri::command]
-pub async fn check_process_running(
-    app_id: String,
-    settings_state: tauri::State<'_, SettingsState>,
-) -> Result<bool, String> {
-    let app = find_app_config(&app_id, settings_state.is_secret_unlocked())?;
-    let process_name = app.process_name;
-    if process_name.trim().is_empty() {
-        return Ok(false);
+pub async fn check_process_running(app_id: String) -> Result<Vec<String>, String> {
+    let app = find_app_config(&app_id)?;
+    let process_names = app.all_process_names();
+    if process_names.is_empty() {
+        return Ok(Vec::new());
     }
 
-    tokio::task::spawn_blocking(move || is_process_running(&process_name))
+    tokio::task::spawn_blocking(move || find_running_processes(&process_names))
         .await
         .map_err(|err| format!("Сбой проверки запущенных процессов: {err}"))?
 }
 
-/// Принудительно завершает процесс указанной программы перед установкой или удалением.
+/// Принудительно завершает все отслеживаемые процессы указанной программы перед установкой или удалением.
 #[tauri::command]
-pub async fn close_process(
-    app_id: String,
-    settings_state: tauri::State<'_, SettingsState>,
-) -> Result<(), String> {
-    let app = find_app_config(&app_id, settings_state.is_secret_unlocked())?;
-    terminate_process(&app.process_name).await
+pub async fn close_process(app_id: String) -> Result<(), String> {
+    let app = find_app_config(&app_id)?;
+    terminate_processes(&app.all_process_names()).await
 }
 
 /// Структурированная ошибка установки/обновления с необязательным fallback на предыдущий стабильный релиз.
@@ -286,17 +276,14 @@ pub async fn install_or_update_app(
     clients: tauri::State<'_, HttpClients>,
     install_lock: tauri::State<'_, InstallLock>,
     cancel_registry: tauri::State<'_, DownloadCancelRegistry>,
-    settings_state: tauri::State<'_, SettingsState>,
     tray_state: tauri::State<'_, TrayRuntimeState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AppStatusDto, InstallFailureDto> {
-    let app = find_app_config(&app_id, settings_state.is_secret_unlocked()).map_err(|msg| {
-        InstallFailureDto {
-            message: msg,
-            fallback_tag: None,
-            fallback_version: None,
-            cancelled: false,
-        }
+    let app = find_app_config(&app_id).map_err(|msg| InstallFailureDto {
+        message: msg,
+        fallback_tag: None,
+        fallback_version: None,
+        cancelled: false,
     })?;
 
     let _op_guard = ActiveOpGuard::start(&app_handle, tray_state.inner());
@@ -305,7 +292,7 @@ pub async fn install_or_update_app(
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
 
-    let tag = match download_and_install_sequential(
+    let install_ok = match download_and_install_sequential(
         &app,
         known_tag,
         clean_target_tag.clone(),
@@ -317,13 +304,24 @@ pub async fn install_or_update_app(
     )
     .await
     {
-        Ok(installed_tag) => installed_tag,
+        Ok(outcome) => outcome,
         Err(InstallPipelineError::Cancelled) => {
             logger::log_line(&format!("Скачивание «{}» отменено пользователем", app.name));
             tray_state.record_task_outcome(&app.name, false, true, None);
-            emit_cancelled_install(&app_handle, &app.id);
+            emit_cancelled_install(&app_handle, &app.id, "Скачивание отменено");
             return Err(InstallFailureDto {
                 message: "Скачивание отменено".to_string(),
+                fallback_tag: None,
+                fallback_version: None,
+                cancelled: true,
+            });
+        }
+        Err(InstallPipelineError::CancelledByUser) => {
+            logger::log_line(&format!("Установка «{}» отменена пользователем (код 1223)", app.name));
+            tray_state.record_task_outcome(&app.name, false, true, None);
+            emit_cancelled_install(&app_handle, &app.id, "Установка отменена");
+            return Err(InstallFailureDto {
+                message: "Установка отменена".to_string(),
                 fallback_tag: None,
                 fallback_version: None,
                 cancelled: true,
@@ -380,23 +378,33 @@ pub async fn install_or_update_app(
             cancelled: false,
         })?;
     let presence = resolve_presence(&app, &snapshot);
-    let dto = build_checked_dto(&app, presence, Ok((tag.clone(), tag)));
+    let mut dto = build_checked_dto(
+        &app,
+        presence,
+        Ok((install_ok.tag.clone(), install_ok.tag)),
+    );
+    dto.reboot_required = install_ok.reboot_required;
     let version_suffix = dto
         .installed_version
         .as_deref()
         .or(dto.latest_version.as_deref())
         .map(|v| format!(" {v}"))
         .unwrap_or_default();
+    let reboot_suffix = if dto.reboot_required {
+        " (требуется перезагрузка)"
+    } else {
+        ""
+    };
     tray_state.record_task_outcome(
         &app.name,
         true,
         false,
-        Some(format!("{}{version_suffix}", app.name)),
+        Some(format!("{}{version_suffix}{reboot_suffix}", app.name)),
     );
     Ok(dto)
 }
 
-fn emit_cancelled_install(app_handle: &tauri::AppHandle, app_id: &str) {
+fn emit_cancelled_install(app_handle: &tauri::AppHandle, app_id: &str, message: &str) {
     emit_progress(
         app_handle,
         InstallProgressEvent {
@@ -405,7 +413,7 @@ fn emit_cancelled_install(app_handle: &tauri::AppHandle, app_id: &str) {
             downloaded_bytes: 0,
             total_bytes: None,
             percent: None,
-            message: Some("Скачивание отменено".to_string()),
+            message: Some(message.to_string()),
             fallback_tag: None,
             fallback_version: None,
         },
@@ -532,11 +540,10 @@ pub async fn uninstall_app(
     app_id: String,
     known_tag: Option<String>,
     install_lock: tauri::State<'_, InstallLock>,
-    settings_state: tauri::State<'_, SettingsState>,
     tray_state: tauri::State<'_, TrayRuntimeState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AppStatusDto, String> {
-    let app = find_app_config(&app_id, settings_state.is_secret_unlocked())?;
+    let app = find_app_config(&app_id)?;
     let _op_guard = ActiveOpGuard::start(&app_handle, tray_state.inner());
     let _queue_guard = install_lock.0.lock().await;
 
@@ -685,7 +692,6 @@ pub async fn get_release_notes(
     known_version: Option<String>,
     clients: tauri::State<'_, HttpClients>,
     cache: tauri::State<'_, ReleaseNotesCache>,
-    settings_state: tauri::State<'_, SettingsState>,
 ) -> Result<ReleaseNotesResult, String> {
     let primary_key =
         build_release_notes_cache_key(&app_id, known_tag.as_deref(), known_version.as_deref());
@@ -693,8 +699,8 @@ pub async fn get_release_notes(
         return Ok(cached);
     }
 
-    let app = find_app_config(&app_id, settings_state.is_secret_unlocked())?;
-    let notes = fetch_release_notes(
+    let app = find_app_config(&app_id)?;
+    let (notes, matches_requested_tag) = fetch_release_notes(
         &clients.head,
         &clients.download,
         &app,
@@ -708,14 +714,29 @@ pub async fn get_release_notes(
         app.name, notes.version, notes.is_empty
     ));
 
-    cache.insert(primary_key, notes.clone()).await;
-    if !notes.version.trim().is_empty() {
-        let resolved_key =
-            build_release_notes_cache_key(&app_id, None, Some(notes.version.as_str()));
-        cache.insert(resolved_key, notes.clone()).await;
-    }
+    store_release_notes_in_cache(&cache, &app_id, primary_key, notes.clone(), matches_requested_tag)
+        .await;
 
     Ok(notes)
+}
+
+async fn store_release_notes_in_cache(
+    cache: &ReleaseNotesCache,
+    app_id: &str,
+    primary_key: String,
+    notes: ReleaseNotesResult,
+    matches_requested_tag: bool,
+) {
+    // Если запрошенный тег вернул 404 и подгрузился /releases/latest другой версии,
+    // не записываем чужие release notes под ключом отсутствующего тега.
+    if matches_requested_tag {
+        cache.insert(primary_key, notes.clone()).await;
+    }
+    if !notes.version.trim().is_empty() {
+        let resolved_key =
+            build_release_notes_cache_key(app_id, None, Some(notes.version.as_str()));
+        cache.insert(resolved_key, notes).await;
+    }
 }
 
 /// Безопасно открывает внешнюю HTTPS-ссылку в системном браузере по умолчанию (без shell-инъекций).
@@ -783,32 +804,14 @@ pub async fn save_app_settings(
     settings_state.save_and_update(settings)
 }
 
-/// Активирует праздничный промокод, сохраняет в `settings.json` и возвращает статус активации.
-#[tauri::command]
-pub async fn redeem_promo_code(
-    code: String,
-    settings_state: tauri::State<'_, SettingsState>,
-) -> Result<PromoRedeemResult, String> {
-    let result = settings_state.redeem_promo(&code)?;
-    logger::log_line(&format!("Попытка активации промокода: {:?}", result.status));
-    Ok(result)
-}
-
-/// Отмечает в настройках, что приветственное сообщение вкладки «Секретное» уже просмотрено.
-#[tauri::command]
-pub async fn mark_secret_notice_seen(
-    settings_state: tauri::State<'_, SettingsState>,
-) -> Result<AppSettings, String> {
-    settings_state.mark_secret_notice_seen()
-}
-
 /// Проверяет наличие новой версии самого «Обновщика» на GitHub Releases (`qpwqp069-sys/Obnovshik`).
 #[tauri::command]
 pub async fn check_self_update(
     clients: tauri::State<'_, HttpClients>,
+    self_cache: tauri::State<'_, SelfUpdateCache>,
     app_handle: tauri::AppHandle,
 ) -> Result<SelfUpdateCheckDto, String> {
-    check_self_update_status(&clients.download, &app_handle).await
+    check_self_update_status(&clients.download, self_cache.inner(), &app_handle).await
 }
 
 /// Скачивает `*Setup*.exe` новой версии в `%TEMP%`, запускает мастер обновления и закрывает текущий процесс.
@@ -816,12 +819,14 @@ pub async fn check_self_update(
 pub async fn start_self_update(
     clients: tauri::State<'_, HttpClients>,
     self_lock: tauri::State<'_, SelfUpdateLock>,
+    self_cache: tauri::State<'_, SelfUpdateCache>,
     cancel_registry: tauri::State<'_, DownloadCancelRegistry>,
     app_handle: tauri::AppHandle,
 ) -> Result<bool, String> {
     download_and_launch_self_update(
         &clients.download,
         self_lock.inner(),
+        self_cache.inner(),
         cancel_registry.inner(),
         &app_handle,
     )
@@ -1051,7 +1056,7 @@ fn build_local_dto(app: &AppConfig, presence: LocalAppPresence) -> AppStatusDto 
         download_file_path,
         status,
         error_message: None,
-        is_secret: app.is_secret,
+        reboot_required: false,
     }
 }
 
@@ -1100,12 +1105,17 @@ fn build_checked_dto(
     let installed_norm = match normalize_version(&local_raw) {
         Ok(ver) => ver,
         Err(err) => {
+            if local_raw == "неизвестно" {
+                // Оставляем возможность обновить программу поверх, даже если локальная версия не определилась.
+                dto.installed_version = Some("неизвестно".to_string());
+                dto.status = UpdateStatus::UpdateAvailable;
+                dto.error_message = None;
+                return dto;
+            }
             dto.status = UpdateStatus::Error;
-            dto.error_message = Some(if local_raw == "неизвестно" {
-                "Программа установлена, но её локальная версия не указана в реестре и файлах".to_string()
-            } else {
-                format!("Не удалось распознать локальную версию \"{local_raw}\": {err}")
-            });
+            dto.error_message = Some(format!(
+                "Не удалось распознать локальную версию \"{local_raw}\": {err}"
+            ));
             return dto;
         }
     };
@@ -1152,6 +1162,7 @@ mod tests {
             registry_patterns: vec!["OBS Studio*".to_string()],
             registry_pattern: None,
             process_name: "obs64.exe".to_string(),
+            extra_process_names: vec![],
             repo: Some("obsproject/obs-studio".to_string()),
             installer_mask: "OBS-Studio-*.exe".to_string(),
             installer_exclude: vec![],
@@ -1159,7 +1170,6 @@ mod tests {
             install_mode: None,
             homepage_url: None,
             source: None,
-            is_secret: false,
         };
 
         let presence = LocalAppPresence::InstalledRegistry {
@@ -1179,11 +1189,29 @@ mod tests {
         };
         let checked_dto =
             build_checked_dto(&app, checked_presence, Ok(("31.0.3".to_string(), "31.0.3".to_string())));
-        assert!(matches!(checked_dto.status, UpdateStatus::Error));
-        assert!(checked_dto
-            .error_message
-            .as_deref()
-            .is_some_and(|m| m.contains("не указана в реестре")));
+        assert!(matches!(checked_dto.status, UpdateStatus::UpdateAvailable));
+        assert_eq!(checked_dto.installed_version.as_deref(), Some("неизвестно"));
+        assert_eq!(checked_dto.latest_version.as_deref(), Some("31.0.3"));
+        assert!(checked_dto.error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn does_not_cache_latest_notes_under_missing_404_tag_key() {
+        let cache = ReleaseNotesCache::new();
+        let requested_key = build_release_notes_cache_key("app", Some("v1.0.0"), Some("1.0.0"));
+        let notes = ReleaseNotesResult {
+            app_id: "app".to_string(),
+            version: "1.1.0".to_string(),
+            body_markdown: "- Latest release notes".to_string(),
+            release_url: "https://github.com/o/r/releases/tag/v1.1.0".to_string(),
+            is_empty: false,
+        };
+
+        store_release_notes_in_cache(&cache, "app", requested_key.clone(), notes.clone(), false)
+            .await;
+        assert!(cache.get(&requested_key).await.is_none());
+        let resolved_key = build_release_notes_cache_key("app", None, Some("1.1.0"));
+        assert_eq!(cache.get(&resolved_key).await, Some(notes));
     }
 
     #[tokio::test]

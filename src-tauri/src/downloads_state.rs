@@ -529,6 +529,7 @@ mod tests {
                 registry_patterns: vec![],
                 registry_pattern: None,
                 process_name: String::new(),
+                extra_process_names: vec![],
                 repo: Some("pbatard/rufus".to_string()),
                 installer_mask: "rufus-*.exe".to_string(),
                 installer_exclude: vec![],
@@ -536,7 +537,6 @@ mod tests {
                 install_mode: Some(InstallMode::Download),
                 homepage_url: None,
                 source: None,
-                is_secret: false,
             },
             AppConfig {
                 id: "missing-app".to_string(),
@@ -546,6 +546,7 @@ mod tests {
                 registry_patterns: vec![],
                 registry_pattern: None,
                 process_name: String::new(),
+                extra_process_names: vec![],
                 repo: Some("o/m".to_string()),
                 installer_mask: "deleted.exe".to_string(),
                 installer_exclude: vec![],
@@ -553,7 +554,6 @@ mod tests {
                 install_mode: Some(InstallMode::Download),
                 homepage_url: None,
                 source: None,
-                is_secret: false,
             },
         ];
 

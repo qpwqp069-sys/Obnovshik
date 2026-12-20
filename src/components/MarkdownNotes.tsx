@@ -203,7 +203,25 @@ function findNextSpecialIndex(text: string, from: number): number {
   return earliest;
 }
 
-function renderInline(
+const BR_TAG_RE = /^<br\s*\/?>/i;
+
+export function findMatchingCloseParen(text: string, startIndex: number): number {
+  let depth = 0;
+  for (let idx = startIndex; idx < text.length; idx += 1) {
+    const ch = text[idx];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      if (depth === 0) {
+        return idx;
+      }
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
+export function renderInline(
   text: string,
   onOpenExternalUrl: (url: string) => void,
   keyPrefix = "in",
@@ -213,13 +231,12 @@ function renderInline(
     return [text];
   }
 
-  const normalized = text.replace(/<br\s*\/?>/gi, "\n");
   const nodes: ReactNode[] = [];
   let pos = 0;
   let seq = 0;
 
-  while (pos < normalized.length) {
-    const remaining = normalized.slice(pos);
+  while (pos < text.length) {
+    const remaining = text.slice(pos);
 
     if (remaining.startsWith("\n")) {
       nodes.push(<br key={`${keyPrefix}-br-${seq++}`} />);
@@ -227,7 +244,7 @@ function renderInline(
       continue;
     }
 
-    // 1. Инлайн-код `...`
+    // 1. Инлайн-код `...` (не интерпретируем `<br>` и прочий Markdown внутри кода)
     if (remaining.startsWith("`")) {
       const endTick = remaining.indexOf("`", 1);
       if (endTick > 1) {
@@ -242,6 +259,14 @@ function renderInline(
         pos += endTick + 1;
         continue;
       }
+    }
+
+    // 1b. HTML-перенос <br> / <br/> вне инлайн-кода
+    const brMatch = remaining.startsWith("<") ? BR_TAG_RE.exec(remaining) : null;
+    if (brMatch) {
+      nodes.push(<br key={`${keyPrefix}-br-${seq++}`} />);
+      pos += brMatch[0].length;
+      continue;
     }
 
     // 2. HTML-ссылка <a href="https://...">текст</a>
@@ -261,11 +286,11 @@ function renderInline(
       continue;
     }
 
-    // 3. Markdown-ссылка [label](url)
+    // 3. Markdown-ссылка [label](url) с поддержкой сбалансированных скобок внутри URL
     if (remaining.startsWith("[")) {
       const closeBracket = remaining.indexOf("]", 1);
       if (closeBracket > 0 && remaining[closeBracket + 1] === "(") {
-        const closeParen = remaining.indexOf(")", closeBracket + 2);
+        const closeParen = findMatchingCloseParen(remaining, closeBracket + 2);
         if (closeParen > closeBracket + 2) {
           const label = remaining.slice(1, closeBracket);
           const rawUrl = remaining.slice(closeBracket + 2, closeParen).trim();
@@ -316,7 +341,7 @@ function renderInline(
     // 5. Жирный текст **...** или __...__
     if (remaining.startsWith("**") || remaining.startsWith("__")) {
       const marker = remaining.slice(0, 2);
-      const prevChar = pos > 0 ? normalized[pos - 1] : " ";
+      const prevChar = pos > 0 ? text[pos - 1] : " ";
       const allowOpen = marker === "**" || !/[a-zA-Z0-9]/.test(prevChar);
       const closeIdx = allowOpen ? remaining.indexOf(marker, 2) : -1;
       if (closeIdx > 2) {
@@ -363,8 +388,8 @@ function renderInline(
     }
 
     // Обычный текст до следующего спецсимвола
-    const nextSpecial = findNextSpecialIndex(normalized, pos + 1);
-    nodes.push(normalized.slice(pos, nextSpecial));
+    const nextSpecial = findNextSpecialIndex(text, pos + 1);
+    nodes.push(text.slice(pos, nextSpecial));
     pos = nextSpecial;
   }
 

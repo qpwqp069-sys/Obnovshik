@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, InstallMode};
 use crate::github::{emit_progress, InstallProgressEvent, InstallStage};
-use crate::installer::run_process_with_output;
+use crate::installer::{run_process_with_output, ProcessOutcome};
 use crate::logger;
 use crate::registry::{is_safe_local_fixed_exe_path, InstalledAppInfo};
 use regex::Regex;
@@ -73,7 +73,7 @@ pub async fn run_registry_uninstall(
         },
     );
 
-    run_process_with_output(
+    let outcome = run_process_with_output(
         Path::new(&plan.program),
         &plan.args,
         plan.is_interactive,
@@ -81,6 +81,10 @@ pub async fn run_registry_uninstall(
         "Деинсталлятор",
     )
     .await?;
+
+    if outcome == ProcessOutcome::CancelledByUser {
+        return Err(format!("Удаление «{}» отменено пользователем", app.name));
+    }
 
     Ok(plan.is_interactive)
 }
@@ -422,6 +426,7 @@ mod tests {
             registry_patterns: vec!["Test*".to_string()],
             registry_pattern: None,
             process_name: "test.exe".to_string(),
+            extra_process_names: vec![],
             repo: Some("owner/test".to_string()),
             installer_mask: "test-*.exe".to_string(),
             installer_exclude: vec![],
@@ -432,7 +437,6 @@ mod tests {
             install_mode: Some(mode),
             homepage_url: None,
             source: None,
-            is_secret: false,
         }
     }
 

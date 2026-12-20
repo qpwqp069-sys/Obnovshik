@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 const SETTINGS_FILE_NAME: &str = "settings.json";
-pub const PROMO_1K_VIEWS: &str = "1кпросмотров";
 
 static SETTINGS_FILE_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -33,6 +32,8 @@ pub enum TrayCompletionBehavior {
 }
 
 /// Пользовательские настройки приложения, хранимые в `%LOCALAPPDATA%\Obnovshik\settings.json`.
+/// Намеренно без `deny_unknown_fields`, чтобы старые файлы настроек (например, с полями
+/// удалённой акции промокодов) читались без сброса пользовательских параметров.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -42,10 +43,6 @@ pub struct AppSettings {
     pub close_behavior: CloseBehavior,
     #[serde(default)]
     pub tray_completion_behavior: TrayCompletionBehavior,
-    #[serde(default)]
-    pub activated_promos: Vec<String>,
-    #[serde(default)]
-    pub secret_notice_seen: bool,
 }
 
 impl Default for AppSettings {
@@ -54,44 +51,8 @@ impl Default for AppSettings {
             auto_check_updates: default_auto_check_updates(),
             close_behavior: CloseBehavior::Exit,
             tray_completion_behavior: TrayCompletionBehavior::NotifyOnly,
-            activated_promos: Vec::new(),
-            secret_notice_seen: false,
         }
     }
-}
-
-impl AppSettings {
-    pub fn has_promo(&self, normalized_code: &str) -> bool {
-        self.activated_promos
-            .iter()
-            .any(|item| normalize_promo_code(item) == normalized_code)
-    }
-
-    pub fn is_secret_unlocked(&self) -> bool {
-        self.has_promo(PROMO_1K_VIEWS)
-    }
-}
-
-/// Статус результата активации промокода.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PromoRedeemStatus {
-    Activated,
-    AlreadyActivated,
-    Invalid,
-}
-
-/// Ответ команды `redeem_promo_code`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct PromoRedeemResult {
-    pub status: PromoRedeemStatus,
-    pub message: String,
-    pub settings: AppSettings,
-}
-
-/// Приводит введённый промокод к каноническому виду (обрезка пробелов + полный Unicode lowercase без ASCII-подмен).
-pub fn normalize_promo_code(raw: &str) -> String {
-    raw.trim().to_lowercase()
 }
 
 /// Управляемое состояние настроек с мгновенным неблокирующим чтением (в т.ч. в обработчиках событий окна).
@@ -114,70 +75,17 @@ impl SettingsState {
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
-    pub fn is_secret_unlocked(&self) -> bool {
-        self.snapshot().is_secret_unlocked()
-    }
-
     pub fn save_and_update(&self, next: AppSettings) -> Result<AppSettings, String> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let mut updated = guard.clone();
-        updated.auto_check_updates = next.auto_check_updates;
-        updated.close_behavior = next.close_behavior;
-        updated.tray_completion_behavior = next.tray_completion_behavior;
+        let updated = AppSettings {
+            auto_check_updates: next.auto_check_updates,
+            close_behavior: next.close_behavior,
+            tray_completion_behavior: next.tray_completion_behavior,
+        };
         save_settings_to_path(&settings_file_path(), &updated)?;
         *guard = updated.clone();
         Ok(updated)
     }
-
-    pub fn redeem_promo(&self, raw_code: &str) -> Result<PromoRedeemResult, String> {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        redeem_promo_in_memory(&mut guard, &settings_file_path(), raw_code)
-    }
-
-    pub fn mark_secret_notice_seen(&self) -> Result<AppSettings, String> {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if !guard.secret_notice_seen {
-            let mut candidate = guard.clone();
-            candidate.secret_notice_seen = true;
-            save_settings_to_path(&settings_file_path(), &candidate)?;
-            *guard = candidate;
-        }
-        Ok(guard.clone())
-    }
-}
-
-fn redeem_promo_in_memory(
-    current: &mut AppSettings,
-    path: &Path,
-    raw_code: &str,
-) -> Result<PromoRedeemResult, String> {
-    let normalized = normalize_promo_code(raw_code);
-    if normalized != PROMO_1K_VIEWS {
-        return Ok(PromoRedeemResult {
-            status: PromoRedeemStatus::Invalid,
-            message: "Промокод неверен или не найден".to_string(),
-            settings: current.clone(),
-        });
-    }
-
-    if current.has_promo(PROMO_1K_VIEWS) {
-        return Ok(PromoRedeemResult {
-            status: PromoRedeemStatus::AlreadyActivated,
-            message: "Промокод уже был активирован ранее".to_string(),
-            settings: current.clone(),
-        });
-    }
-
-    let mut candidate = current.clone();
-    candidate.activated_promos.push(PROMO_1K_VIEWS.to_string());
-    save_settings_to_path(path, &candidate)?;
-    *current = candidate.clone();
-
-    Ok(PromoRedeemResult {
-        status: PromoRedeemStatus::Activated,
-        message: "Промокод успешно активирован! Проверьте главный экран".to_string(),
-        settings: candidate,
-    })
 }
 
 /// Возвращает путь к `%LOCALAPPDATA%\Obnovshik\settings.json`.
@@ -310,8 +218,6 @@ mod tests {
             auto_check_updates: false,
             close_behavior: CloseBehavior::MinimizeToTray,
             tray_completion_behavior: TrayCompletionBehavior::NotifyAndExit,
-            activated_promos: vec![PROMO_1K_VIEWS.to_string()],
-            secret_notice_seen: true,
         };
 
         save_settings_to_path(&target, &custom)?;
@@ -325,44 +231,32 @@ mod tests {
     }
 
     #[test]
-    fn promo_validation_handles_unicode_cyrillic_rejects_latin_and_persists() -> Result<(), String> {
+    fn loads_legacy_settings_json_with_removed_promo_fields() {
         let base =
-            std::env::temp_dir().join(format!("obnovshik-promo-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("obnovshik-settings-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let target = base.join("settings.json");
+        std::fs::create_dir_all(&base).expect("create temp legacy dir");
 
-        let mut settings = AppSettings::default();
+        let legacy_path = base.join("settings.json");
+        let legacy_json = r#"{
+            "auto_check_updates": false,
+            "close_behavior": "minimize_to_tray",
+            "tray_completion_behavior": "notify_and_exit",
+            "activated_promos": ["1кпросмотров"],
+            "secret_notice_seen": true
+        }"#;
+        std::fs::write(&legacy_path, legacy_json).expect("write legacy settings");
 
-        // Латинская `K` или смешанная латинская `O` должны отклоняться.
-        for bad in ["1KПРОСМОТРОВ", "1kпросмотров", "1КПРOСМОТРОВ", "", "   ", "1кпросмотр"] {
-            let res = redeem_promo_in_memory(&mut settings, &target, bad)?;
-            assert_eq!(res.status, PromoRedeemStatus::Invalid, "must reject {bad:?}");
-            assert_eq!(res.message, "Промокод неверен или не найден");
-            assert!(!settings.is_secret_unlocked());
-        }
-
-        // Кириллический код с пробелами и смешанным регистром активируется.
-        let ok = redeem_promo_in_memory(&mut settings, &target, "  1КпРоСмОтРоВ \t ")?;
-        assert_eq!(ok.status, PromoRedeemStatus::Activated);
+        let parsed = load_settings_from_path(&legacy_path);
         assert_eq!(
-            ok.message,
-            "Промокод успешно активирован! Проверьте главный экран"
+            parsed,
+            AppSettings {
+                auto_check_updates: false,
+                close_behavior: CloseBehavior::MinimizeToTray,
+                tray_completion_behavior: TrayCompletionBehavior::NotifyAndExit,
+            }
         );
-        assert!(settings.is_secret_unlocked());
-        assert_eq!(settings.activated_promos, vec!["1кпросмотров".to_string()]);
-
-        // Повторный ввод (в том числе в нижнем регистре) возвращает already_activated без дубля.
-        let dup = redeem_promo_in_memory(&mut settings, &target, "1кпросмотров")?;
-        assert_eq!(dup.status, PromoRedeemStatus::AlreadyActivated);
-        assert_eq!(dup.message, "Промокод уже был активирован ранее");
-        assert_eq!(settings.activated_promos.len(), 1);
-
-        // Проверяем реальное сохранение на диск.
-        let reloaded = load_settings_from_path(&target);
-        assert!(reloaded.is_secret_unlocked());
-        assert!(!reloaded.secret_notice_seen);
 
         let _ = std::fs::remove_dir_all(&base);
-        Ok(())
     }
 }

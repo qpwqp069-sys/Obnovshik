@@ -6,8 +6,6 @@ import {
   ArrowDownToLine,
   Download,
   FileText,
-  Gift,
-  Info,
   RefreshCw,
   RotateCcw,
   Search,
@@ -21,7 +19,6 @@ import {
   ProcessConfirmDialog,
   type ProcessActionKind,
 } from "./components/ProcessConfirmDialog";
-import { SecretNoticeModal } from "./components/SecretNoticeModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { ToastStack } from "./components/ToastStack";
 import type {
@@ -32,8 +29,6 @@ import type {
   FilterTab,
   InstallFailurePayload,
   InstallProgressEvent,
-  PromoRedeemResult,
-  PromoRedeemStatus,
   ReleaseNotesDto,
   ReleaseNotesState,
   SelfUpdateCheckDto,
@@ -88,14 +83,11 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   auto_check_updates: true,
   close_behavior: "exit",
   tray_completion_behavior: "notify_only",
-  activated_promos: [],
-  secret_notice_seen: false,
 };
-
-const PROMO_1K_VIEWS = "1кпросмотров";
 
 interface PendingProcessPrompt {
   app: AppStatusDto;
+  runningProcesses: string[];
   actionKind: ProcessActionKind;
   resolve: (confirmed: boolean) => void;
 }
@@ -140,22 +132,21 @@ function formatSummary(
   if (isQueueRunning) {
     return "Выполняется операция с программами…";
   }
-  const regularApps = apps.filter((a) => !a.is_secret);
-  if (regularApps.length === 0) {
+  if (apps.length === 0) {
     return hasError ? "Ошибка сканирования реестра" : "Нет отслеживаемых программ";
   }
 
-  const installedCount = regularApps.filter((a) => a.status !== "not_installed").length;
+  const installedCount = apps.filter((a) => a.status !== "not_installed").length;
   if (!hasChecked) {
-    return `Программ в каталоге: ${regularApps.length} · Установлено: ${installedCount}`;
+    return `Программ в каталоге: ${apps.length} · Установлено: ${installedCount}`;
   }
 
-  const updatesCount = regularApps.filter((a) => a.status === "update_available").length;
+  const updatesCount = apps.filter((a) => a.status === "update_available").length;
   if (updatesCount > 0) {
     return `Доступно обновлений: ${updatesCount}`;
   }
 
-  const errorsCount = regularApps.filter((a) => a.status === "error").length;
+  const errorsCount = apps.filter((a) => a.status === "error").length;
   if (errorsCount > 0) {
     return `Проверка завершена с ошибками: ${errorsCount}`;
   }
@@ -181,15 +172,11 @@ export function App() {
   const [processCloseError, setProcessCloseError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const [appVersion, setAppVersion] = useState("1.4.1");
+  const [appVersion, setAppVersion] = useState("1.4.2");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [isSubmittingPromo, setIsSubmittingPromo] = useState(false);
-  const [promoStatus, setPromoStatus] = useState<PromoRedeemStatus | null>(null);
-  const [promoMessage, setPromoMessage] = useState<string | null>(null);
-  const [isSecretNoticeOpen, setIsSecretNoticeOpen] = useState(false);
   const [selfUpdateInfo, setSelfUpdateInfo] = useState<SelfUpdateCheckDto | null>(null);
   const [isCheckingSelfUpdate, setIsCheckingSelfUpdate] = useState(false);
   const [selfUpdateError, setSelfUpdateError] = useState<string | null>(null);
@@ -209,6 +196,7 @@ export function App() {
   const queueRef = useRef<QueuedInstallTask[]>([]);
   const queueBusyRef = useRef(false);
   const isBatchUpdateAllRef = useRef(false);
+  const batchStopRequestedRef = useRef(false);
   const appsRef = useRef<AppStatusDto[]>([]);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const scanRequestIdRef = useRef(0);
@@ -218,7 +206,10 @@ export function App() {
   const logRequestIdRef = useRef(0);
   const isLogModalOpenRef = useRef(false);
   const releaseNotesRef = useRef<Record<string, ReleaseNotesState>>({});
+  const expandedNotesRef = useRef<Record<string, boolean>>({});
   const notesRequestSeqRef = useRef<Record<string, number>>({});
+  const selfUpdateCheckBusyRef = useRef(false);
+  const selfUpdateBusyRef = useRef(false);
 
   useEffect(() => {
     isLogModalOpenRef.current = isLogModalOpen;
@@ -229,8 +220,17 @@ export function App() {
   }, [releaseNotesById]);
 
   useEffect(() => {
+    expandedNotesRef.current = expandedNotesById;
+  }, [expandedNotesById]);
+
+  useEffect(() => {
     appsRef.current = apps;
   }, [apps]);
+
+  useEffect(() => {
+    selfUpdateBusyRef.current =
+      selfUpdateTask?.stage === "downloading" || selfUpdateTask?.stage === "launching";
+  }, [selfUpdateTask]);
 
   useEffect(() => {
     const timers = toastTimersRef.current;
@@ -267,6 +267,10 @@ export function App() {
   );
 
   const runSelfUpdateCheck = useCallback(async (silentOnError: boolean) => {
+    if (selfUpdateCheckBusyRef.current || selfUpdateBusyRef.current) {
+      return;
+    }
+    selfUpdateCheckBusyRef.current = true;
     setIsCheckingSelfUpdate(true);
     if (!silentOnError) {
       setSelfUpdateError(null);
@@ -284,6 +288,7 @@ export function App() {
         setSelfUpdateError(msg);
       }
     } finally {
+      selfUpdateCheckBusyRef.current = false;
       setIsCheckingSelfUpdate(false);
     }
   }, []);
@@ -351,6 +356,7 @@ export function App() {
   }, [runSelfUpdateCheck]);
 
   useEffect(() => {
+    let disposed = false;
     let unlistenInstall: (() => void) | undefined;
     let unlistenSelfUpdate: (() => void) | undefined;
 
@@ -395,7 +401,11 @@ export function App() {
         };
       });
     }).then((fn) => {
-      unlistenInstall = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlistenInstall = fn;
+      }
     });
 
     void listen<SelfUpdateProgressEvent>("self-update-progress", (event) => {
@@ -417,29 +427,57 @@ export function App() {
         message: payload.message,
       });
     }).then((fn) => {
-      unlistenSelfUpdate = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlistenSelfUpdate = fn;
+      }
     });
 
     return () => {
+      disposed = true;
       if (unlistenInstall) {
         unlistenInstall();
+        unlistenInstall = undefined;
       }
       if (unlistenSelfUpdate) {
         unlistenSelfUpdate();
+        unlistenSelfUpdate = undefined;
       }
     };
   }, [pushToast]);
 
   const askUserToCloseProcess = useCallback(
-    (app: AppStatusDto, actionKind: ProcessActionKind): Promise<boolean> => {
+    (
+      app: AppStatusDto,
+      runningProcesses: string[],
+      actionKind: ProcessActionKind
+    ): Promise<boolean> => {
       setProcessCloseError(null);
       setIsClosingProcess(false);
       return new Promise((resolve) => {
-        setPendingPrompt({ app, actionKind, resolve });
+        setPendingPrompt({ app, runningProcesses, actionKind, resolve });
       });
     },
     []
   );
+
+  const clearQueuedTasks = useCallback((excludeAppId?: string) => {
+    const hadQueued = queueRef.current.length > 0;
+    queueRef.current = [];
+    setTaskStates((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [id, st] of Object.entries(next)) {
+        if (id !== excludeAppId && st.stage === "queued") {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    return hadQueued;
+  }, []);
 
   const runQueue = useCallback(async () => {
     if (queueBusyRef.current) {
@@ -447,11 +485,21 @@ export function App() {
     }
 
     queueBusyRef.current = true;
+    batchStopRequestedRef.current = false;
     setIsQueueRunning(true);
-    void invoke("begin_task_batch");
+    try {
+      await invoke("begin_task_batch");
+    } catch {
+      // Не блокируем очередь, если сигнал трею не прошёл.
+    }
 
     try {
       while (queueRef.current.length > 0) {
+        if (batchStopRequestedRef.current) {
+          clearQueuedTasks();
+          break;
+        }
+
         const queuedTask = queueRef.current.shift();
         if (!queuedTask) {
           continue;
@@ -466,10 +514,16 @@ export function App() {
         const wasNotInstalled = currentApp.status === "not_installed";
 
         try {
-          const running = await invoke<boolean>("check_process_running", { appId });
-          if (running) {
+          const runningProcesses = await invoke<string[]>("check_process_running", {
+            appId,
+          });
+          if (runningProcesses.length > 0) {
             const actionKind: ProcessActionKind = wasNotInstalled ? "install" : "update";
-            const confirmed = await askUserToCloseProcess(currentApp, actionKind);
+            const confirmed = await askUserToCloseProcess(
+              currentApp,
+              runningProcesses,
+              actionKind
+            );
             if (!confirmed) {
               setTaskStates((prev) => {
                 const next = { ...prev };
@@ -478,6 +532,16 @@ export function App() {
               });
               continue;
             }
+          }
+
+          if (batchStopRequestedRef.current) {
+            setTaskStates((prev) => {
+              const next = { ...prev };
+              delete next[appId];
+              return next;
+            });
+            clearQueuedTasks();
+            break;
           }
 
           const updatedApp = await invoke<AppStatusDto>("install_or_update_app", {
@@ -500,6 +564,9 @@ export function App() {
 
           const versionLabel =
             updatedApp.installed_version ?? updatedApp.latest_version ?? "";
+          const rebootSuffix = updatedApp.reboot_required
+            ? " (требуется перезагрузка)"
+            : "";
           let toastMessage: string;
           if (updatedApp.install_mode === "download") {
             toastMessage = versionLabel
@@ -508,10 +575,16 @@ export function App() {
           } else {
             const verb = wasNotInstalled ? "установлено" : "обновилось";
             toastMessage = versionLabel
-              ? `${updatedApp.name} ${versionLabel} успешно ${verb}!`
-              : `${updatedApp.name} успешно ${verb}!`;
+              ? `${updatedApp.name} ${versionLabel} успешно ${verb}${rebootSuffix}!`
+              : `${updatedApp.name} успешно ${verb}${rebootSuffix}!`;
           }
           pushToast(toastMessage);
+
+          if (batchStopRequestedRef.current && queueRef.current.length > 0) {
+            clearQueuedTasks();
+            pushToast("Очередь обновлений остановлена", "neutral");
+            break;
+          }
         } catch (err) {
           const failure = extractInstallFailure(err);
           setCancellingIds((prev) => {
@@ -524,23 +597,22 @@ export function App() {
           });
 
           if (failure.cancelled) {
-            const stopBatch = isBatchUpdateAllRef.current;
+            const stopBatch = isBatchUpdateAllRef.current || batchStopRequestedRef.current;
             if (stopBatch) {
-              queueRef.current = [];
+              clearQueuedTasks(appId);
             }
             setTaskStates((prev) => {
               const next = { ...prev };
               delete next[appId];
-              if (stopBatch) {
-                for (const [id, st] of Object.entries(next)) {
-                  if (st.stage === "queued") {
-                    delete next[id];
-                  }
-                }
-              }
               return next;
             });
-            pushToast(`Скачивание ${currentApp.name} отменено`, "neutral");
+            const cancelToast = failure.message.includes("Установка отменена")
+              ? `Установка ${currentApp.name} отменена`
+              : `Скачивание ${currentApp.name} отменено`;
+            pushToast(cancelToast, "neutral");
+            if (stopBatch) {
+              break;
+            }
             continue;
           }
 
@@ -558,15 +630,26 @@ export function App() {
               fallbackVersion: allowFallback ? (failure.fallback_version ?? null) : null,
             },
           }));
+
+          if (batchStopRequestedRef.current && queueRef.current.length > 0) {
+            clearQueuedTasks();
+            pushToast("Очередь обновлений остановлена", "neutral");
+            break;
+          }
         }
       }
     } finally {
       isBatchUpdateAllRef.current = false;
+      batchStopRequestedRef.current = false;
       queueBusyRef.current = false;
       setIsQueueRunning(false);
-      void invoke("finish_task_batch");
+      try {
+        await invoke("finish_task_batch");
+      } catch {
+        // Не блокируем интерфейс.
+      }
     }
-  }, [askUserToCloseProcess, pushToast]);
+  }, [askUserToCloseProcess, clearQueuedTasks, pushToast]);
 
   const enqueueInstallTasks = useCallback(
     (tasks: QueuedInstallTask[], asUpdateAllBatch = false) => {
@@ -629,24 +712,36 @@ export function App() {
     [enqueueInstallTasks]
   );
 
-  const handleCancelDownload = useCallback(async (appId: string) => {
-    setCancellingIds((prev) => ({ ...prev, [appId]: true }));
-    if (isBatchUpdateAllRef.current && queueRef.current.length > 0) {
-      queueRef.current = [];
-      setTaskStates((prev) => {
-        const next = { ...prev };
-        for (const [id, st] of Object.entries(next)) {
-          if (id !== appId && st.stage === "queued") {
-            delete next[id];
+  const handleCancelDownload = useCallback(
+    async (appId: string) => {
+      setCancellingIds((prev) => ({ ...prev, [appId]: true }));
+      const isBatch = isBatchUpdateAllRef.current;
+      if (isBatch) {
+        batchStopRequestedRef.current = true;
+      }
+
+      try {
+        const cancelled = await invoke<boolean>("cancel_download", { appId });
+        if (isBatch) {
+          clearQueuedTasks(appId);
+        }
+        if (!cancelled) {
+          setCancellingIds((prev) => {
+            if (!prev[appId]) {
+              return prev;
+            }
+            const next = { ...prev };
+            delete next[appId];
+            return next;
+          });
+          if (isBatch) {
+            pushToast(
+              "Текущая операция уже выполняется — следующие обновления из очереди запущены не будут",
+              "neutral"
+            );
           }
         }
-        return next;
-      });
-    }
-
-    try {
-      const cancelled = await invoke<boolean>("cancel_download", { appId });
-      if (!cancelled) {
+      } catch {
         setCancellingIds((prev) => {
           if (!prev[appId]) {
             return prev;
@@ -656,17 +751,9 @@ export function App() {
           return next;
         });
       }
-    } catch {
-      setCancellingIds((prev) => {
-        if (!prev[appId]) {
-          return prev;
-        }
-        const next = { ...prev };
-        delete next[appId];
-        return next;
-      });
-    }
-  }, []);
+    },
+    [clearQueuedTasks, pushToast]
+  );
 
   const handleInstallFallback = useCallback(
     (appId: string, fallbackTag: string) => {
@@ -734,74 +821,15 @@ export function App() {
       return;
     }
     const updatableIds = apps
-      .filter((app) => !app.is_secret && app.status === "update_available")
+      .filter((app) => app.status === "update_available")
       .map((app) => app.id);
     if (updatableIds.length > 0) {
       enqueueApps(updatableIds, true);
     }
   };
 
-  const isSecretUnlocked = useMemo(
-    () =>
-      settings.activated_promos.some(
-        (code) => code.trim().toLowerCase() === PROMO_1K_VIEWS
-      ),
-    [settings.activated_promos]
-  );
-
-  useEffect(() => {
-    if (activeTab === "secret" && isSecretUnlocked && !settings.secret_notice_seen) {
-      setIsSecretNoticeOpen(true);
-    }
-  }, [activeTab, isSecretUnlocked, settings.secret_notice_seen]);
-
-  const handleRedeemPromo = async (rawCode: string) => {
-    if (isSubmittingPromo) {
-      return;
-    }
-    setIsSubmittingPromo(true);
-    try {
-      const result = await invoke<PromoRedeemResult>("redeem_promo_code", {
-        code: rawCode,
-      });
-      setSettings(result.settings);
-      setPromoStatus(result.status);
-      setPromoMessage(result.message);
-
-      if (result.status === "activated") {
-        if (hasChecked && !isChecking && !isInitialLoading && !isQueueRunning) {
-          void handleCheckUpdates();
-        } else if (!isInitialLoading) {
-          void loadLocalStatus();
-        }
-      }
-    } catch (err) {
-      setPromoStatus("invalid");
-      setPromoMessage(
-        typeof err === "string" ? err : "Не удалось проверить промокод"
-      );
-    } finally {
-      setIsSubmittingPromo(false);
-    }
-  };
-
-  const handleAcknowledgeSecretNotice = useCallback(async () => {
-    setIsSecretNoticeOpen(false);
-    if (!settings.secret_notice_seen) {
-      setSettings((prev) => ({ ...prev, secret_notice_seen: true }));
-      try {
-        const updated = await invoke<AppSettings>("mark_secret_notice_seen");
-        setSettings(updated);
-      } catch {
-        // Не блокируем интерфейс, если запись флага на диск не удалась.
-      }
-    }
-  }, [settings.secret_notice_seen]);
-
   const handleOpenSettings = () => {
     setSettingsError(null);
-    setPromoStatus(null);
-    setPromoMessage(null);
     setIsSettingsOpen(true);
   };
 
@@ -1013,16 +1041,18 @@ export function App() {
 
   const handleToggleNotes = useCallback(
     (app: AppStatusDto) => {
-      setExpandedNotesById((prev) => {
-        const nextOpen = !prev[app.id];
-        if (nextOpen) {
-          void loadReleaseNotesForApp(app, false);
-        }
-        return {
-          ...prev,
-          [app.id]: nextOpen,
-        };
-      });
+      const nextOpen = !expandedNotesRef.current[app.id];
+      expandedNotesRef.current = {
+        ...expandedNotesRef.current,
+        [app.id]: nextOpen,
+      };
+      setExpandedNotesById((prev) => ({
+        ...prev,
+        [app.id]: nextOpen,
+      }));
+      if (nextOpen) {
+        void loadReleaseNotesForApp(app, false);
+      }
     },
     [loadReleaseNotesForApp]
   );
@@ -1124,9 +1154,15 @@ export function App() {
       setIsQueueRunning(true);
 
       try {
-        const running = await invoke<boolean>("check_process_running", { appId });
-        if (running) {
-          const confirmed = await askUserToCloseProcess(currentApp, "uninstall");
+        const runningProcesses = await invoke<string[]>("check_process_running", {
+          appId,
+        });
+        if (runningProcesses.length > 0) {
+          const confirmed = await askUserToCloseProcess(
+            currentApp,
+            runningProcesses,
+            "uninstall"
+          );
           if (!confirmed) {
             return;
           }
@@ -1199,42 +1235,24 @@ export function App() {
     [askUserToCloseProcess, isChecking, isInitialLoading, pushToast]
   );
 
-  const counts = useMemo(() => {
-    const regularApps = apps.filter((a) => !a.is_secret);
-    const secretApps = apps.filter((a) => a.is_secret);
-    return {
-      all: regularApps.length,
-      installed: regularApps.filter((a) => a.status !== "not_installed").length,
-      updates: regularApps.filter((a) => a.status === "update_available").length,
-      secret: secretApps.length,
-    };
-  }, [apps]);
-
-  const visibleTabs = useMemo(() => {
-    if (!isSecretUnlocked) {
-      return FILTER_TABS;
-    }
-    return [...FILTER_TABS, { id: "secret" as FilterTab, label: "Секретное" }];
-  }, [isSecretUnlocked]);
+  const counts = useMemo(
+    () => ({
+      all: apps.length,
+      installed: apps.filter((a) => a.status !== "not_installed").length,
+      updates: apps.filter((a) => a.status === "update_available").length,
+    }),
+    [apps]
+  );
 
   const filteredApps = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
 
     return apps.filter((app) => {
-      if (activeTab === "secret") {
-        if (!app.is_secret) {
-          return false;
-        }
-      } else {
-        if (app.is_secret) {
-          return false;
-        }
-        if (activeTab === "installed" && app.status === "not_installed") {
-          return false;
-        }
-        if (activeTab === "updates" && app.status !== "update_available") {
-          return false;
-        }
+      if (activeTab === "installed" && app.status === "not_installed") {
+        return false;
+      }
+      if (activeTab === "updates" && app.status !== "update_available") {
+        return false;
       }
       if (!query) {
         return true;
@@ -1255,18 +1273,18 @@ export function App() {
   ) => {
     let nextIndex: number | null = null;
     if (event.key === "ArrowRight") {
-      nextIndex = (index + 1) % visibleTabs.length;
+      nextIndex = (index + 1) % FILTER_TABS.length;
     } else if (event.key === "ArrowLeft") {
-      nextIndex = (index - 1 + visibleTabs.length) % visibleTabs.length;
+      nextIndex = (index - 1 + FILTER_TABS.length) % FILTER_TABS.length;
     } else if (event.key === "Home") {
       nextIndex = 0;
     } else if (event.key === "End") {
-      nextIndex = visibleTabs.length - 1;
+      nextIndex = FILTER_TABS.length - 1;
     }
 
     if (nextIndex !== null) {
       event.preventDefault();
-      const targetTab = visibleTabs[nextIndex];
+      const targetTab = FILTER_TABS[nextIndex];
       setActiveTab(targetTab.id);
       const nextBtn = tabRefs.current[nextIndex];
       nextBtn?.focus();
@@ -1361,7 +1379,7 @@ export function App() {
           aria-label="Фильтр программ"
           className="flex min-w-0 items-center gap-1 overflow-x-auto border-b border-[#2c2c2c] sm:border-b-0"
         >
-          {visibleTabs.map((tab, index) => {
+          {FILTER_TABS.map((tab, index) => {
             const selected = activeTab === tab.id;
             return (
               <button
@@ -1470,27 +1488,6 @@ export function App() {
         )}
 
         <div role="tabpanel" aria-labelledby={`tab-${activeTab}`} className="space-y-3">
-          {activeTab === "secret" && isSecretUnlocked && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#2a5e78]/80 bg-[#152d3a]/55 px-3.5 py-2.5 text-xs text-[#d6efff]">
-              <div className="flex min-w-0 items-center gap-2">
-                <Gift className="h-4 w-4 shrink-0 text-[#60cdff]" aria-hidden="true" />
-                <span className="truncate font-medium">
-                  Секретный раздел в честь 1 000 просмотров
-                </span>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setIsSecretNoticeOpen(true)}
-                aria-label="О разделе — открыть приветственное сообщение"
-                className="win-btn inline-flex min-h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-[#2a5e78] bg-[#1b3a4a] px-2.5 py-1 text-[11px] font-medium text-[#d6efff] transition-colors hover:bg-[#22485c]"
-              >
-                <Info className="h-3.5 w-3.5 shrink-0 text-[#60cdff]" aria-hidden="true" />
-                <span>О разделе</span>
-              </button>
-            </div>
-          )}
-
           {isInitialLoading ? (
             <div className="rounded-lg border border-[#383838] bg-[#252525] px-4 py-8 text-center text-sm text-[#a6a6a6]">
               Чтение реестра Windows…
@@ -1580,29 +1577,17 @@ export function App() {
         selfUpdateError={selfUpdateError}
         selfUpdateTask={selfUpdateTask}
         isCancellingSelfUpdate={isCancellingSelfUpdate}
-        isSubmittingPromo={isSubmittingPromo}
-        promoStatus={promoStatus}
-        promoMessage={promoMessage}
         onUpdateSettings={(next) => void handleUpdateSettings(next)}
         onCheckSelfUpdate={() => void runSelfUpdateCheck(false)}
         onStartSelfUpdate={() => void handleStartSelfUpdate()}
         onCancelSelfUpdate={() => void handleCancelSelfUpdate()}
-        onRedeemPromo={(code) => void handleRedeemPromo(code)}
-        onResetPromoFeedback={() => {
-          setPromoStatus(null);
-          setPromoMessage(null);
-        }}
         onOpenExternalUrl={(url) => void handleOpenHomepage(url)}
         onClose={() => setIsSettingsOpen(false)}
       />
 
-      <SecretNoticeModal
-        isOpen={isSecretNoticeOpen}
-        onAcknowledge={() => void handleAcknowledgeSecretNotice()}
-      />
-
       <ProcessConfirmDialog
         app={pendingPrompt?.app ?? null}
+        runningProcesses={pendingPrompt?.runningProcesses}
         actionKind={pendingPrompt?.actionKind}
         isClosingProcess={isClosingProcess}
         errorMessage={processCloseError}

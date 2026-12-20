@@ -6,6 +6,7 @@ export type ProcessActionKind = "install" | "update" | "uninstall";
 
 interface ProcessConfirmDialogProps {
   app: AppStatusDto | null;
+  runningProcesses?: string[];
   actionKind?: ProcessActionKind;
   isClosingProcess: boolean;
   errorMessage: string | null;
@@ -26,12 +27,17 @@ function getActionReasonText(actionKind: ProcessActionKind): string {
 
 export function ProcessConfirmDialog({
   app,
+  runningProcesses,
   actionKind = "update",
   isClosingProcess,
   errorMessage,
   onConfirmCloseAndContinue,
   onCancel,
 }: ProcessConfirmDialogProps) {
+  const processLabel =
+    runningProcesses && runningProcesses.length > 0
+      ? runningProcesses.join(", ")
+      : (app?.process_name ?? "");
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -87,7 +93,7 @@ export function ProcessConfirmDialog({
           <p className="text-sm leading-relaxed text-[#c2c2c2]">
             Обнаружен работающий процесс{" "}
             <code className="rounded bg-[#1c1c1c] px-1.5 py-0.5 text-xs text-[#e5e5e5]">
-              {app?.process_name ?? ""}
+              {processLabel}
             </code>
             . {getActionReasonText(actionKind)}
           </p>
@@ -107,7 +113,11 @@ export function ProcessConfirmDialog({
         <button
           type="button"
           autoFocus
-          onClick={onCancel}
+          onClick={() => {
+            if (!isClosingProcess) {
+              onCancel();
+            }
+          }}
           aria-disabled={isClosingProcess}
           className="win-btn min-h-9 cursor-pointer rounded-md border border-[#454545] bg-[#2e2e2e] px-3.5 py-1.5 text-sm font-medium text-[#e5e5e5] transition-colors hover:bg-[#383838]"
         >

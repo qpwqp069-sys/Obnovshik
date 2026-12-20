@@ -1,15 +1,41 @@
 use std::cmp::Ordering;
 
+/// Компонент пререлизного суффикса версии (например, `beta`, `1`, `rc`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseToken {
+    Numeric(u64),
+    Alpha(String),
+}
+
+impl Ord for PreReleaseToken {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Alpha(_)) => Ordering::Less,
+            (Self::Alpha(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseToken {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Нормализованная версия программы для численного сравнения.
 #[derive(Debug, Clone)]
 pub struct NormalizedVersion {
     pub parts: Vec<u64>,
+    prerelease: Option<Vec<PreReleaseToken>>,
     pub clean: String,
 }
 
 impl PartialEq for NormalizedVersion {
     fn eq(&self, other: &Self) -> bool {
         trimmed_parts(&self.parts) == trimmed_parts(&other.parts)
+            && self.prerelease == other.prerelease
     }
 }
 
@@ -23,7 +49,17 @@ impl PartialOrd for NormalizedVersion {
 
 impl Ord for NormalizedVersion {
     fn cmp(&self, other: &Self) -> Ordering {
-        trimmed_parts(&self.parts).cmp(trimmed_parts(&other.parts))
+        let base_ord = trimmed_parts(&self.parts).cmp(trimmed_parts(&other.parts));
+        if base_ord != Ordering::Equal {
+            return base_ord;
+        }
+        // По правилам SemVer стабильный релиз (`None`) всегда новее пререлиза (`Some(...)`).
+        match (&self.prerelease, &other.prerelease) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(a), Some(b)) => a.cmp(b),
+        }
     }
 }
 
@@ -86,7 +122,11 @@ pub fn normalize_version(raw: &str) -> Result<NormalizedVersion, String> {
         }
     }
 
-    let core_raw = s.split(['-', '+']).next().unwrap_or("").trim();
+    let without_build = s.split('+').next().unwrap_or("").trim();
+    let (core_raw, pre_raw) = match without_build.split_once('-') {
+        Some((base, tail)) => (base.trim(), Some(tail.trim())),
+        None => (without_build, None),
+    };
     if core_raw.is_empty() {
         return Err(format!("Не удалось выделить числовую версию из \"{raw}\""));
     }
@@ -103,7 +143,83 @@ pub fn normalize_version(raw: &str) -> Result<NormalizedVersion, String> {
         }
     }
 
-    Ok(NormalizedVersion { parts, clean })
+    let prerelease = pre_raw.and_then(parse_prerelease_tokens);
+    if let Some(pre_str) = pre_raw.filter(|_| prerelease.is_some()) {
+        clean = format!("{clean}-{pre_str}");
+    }
+
+    Ok(NormalizedVersion {
+        parts,
+        prerelease,
+        clean,
+    })
+}
+
+fn parse_prerelease_tokens(pre_raw: &str) -> Option<Vec<PreReleaseToken>> {
+    let trimmed = pre_raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let known_prefix = [
+        "alpha", "beta", "rc", "preview", "pre", "dev", "nightly", "canary", "snapshot", "test",
+    ]
+    .iter()
+    .any(|kw| {
+        if let Some(rest) = lower.strip_prefix(kw) {
+            rest.is_empty()
+                || rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
+        } else {
+            false
+        }
+    });
+
+    if !known_prefix {
+        return None;
+    }
+
+    let mut tokens = Vec::new();
+    for segment in lower.split(['.', '-', '_']) {
+        if segment.is_empty() {
+            continue;
+        }
+        let mut chars = segment.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_ascii_digit() {
+                let mut num_str = String::new();
+                while let Some(&d) = chars.peek() {
+                    if d.is_ascii_digit() {
+                        num_str.push(d);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if let Ok(val) = num_str.parse::<u64>() {
+                    tokens.push(PreReleaseToken::Numeric(val));
+                }
+            } else {
+                let mut alpha = String::new();
+                while let Some(&a) = chars.peek() {
+                    if !a.is_ascii_digit() {
+                        alpha.push(a);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if !alpha.is_empty() {
+                    tokens.push(PreReleaseToken::Alpha(alpha));
+                }
+            }
+        }
+    }
+
+    (!tokens.is_empty()).then_some(tokens)
 }
 
 fn split_windows_tag_suffix<'a>(core_raw: &'a str) -> Result<(&'a str, Option<u64>), String> {
@@ -227,5 +343,30 @@ mod tests {
                 "expected Err without panic for {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn orders_stable_version_above_prereleases() -> Result<(), String> {
+        let alpha = normalize_version("1.2.3-alpha")?;
+        let beta = normalize_version("1.2.3-beta")?;
+        let beta2 = normalize_version("1.2.3-beta.2")?;
+        let beta10 = normalize_version("1.2.3-beta.10")?;
+        let rc1 = normalize_version("1.2.3-rc1")?;
+        let rc2 = normalize_version("1.2.3-rc.2")?;
+        let stable = normalize_version("1.2.3")?;
+        let next = normalize_version("1.2.4-alpha")?;
+
+        assert!(alpha < beta);
+        assert!(beta < beta2);
+        assert!(beta2 < beta10);
+        assert!(beta10 < rc1);
+        assert!(rc1 < rc2);
+        assert!(rc2 < stable);
+        assert!(beta < stable);
+        assert!(stable < next);
+        assert_eq!(beta.clean, "1.2.3-beta");
+        assert_eq!(rc1.clean, "1.2.3-rc1");
+        assert_eq!(stable.clean, "1.2.3");
+        Ok(())
     }
 }

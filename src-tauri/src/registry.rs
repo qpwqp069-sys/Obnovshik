@@ -324,8 +324,9 @@ fn extract_version_from_display_name(display_name: &str) -> Option<(String, Norm
     for raw_token in display_name.split(|c: char| {
         c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';')
     }) {
-        let token =
-            raw_token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        let token = raw_token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-')
+            .trim_end_matches('.');
         if !token.contains('.') {
             continue;
         }
@@ -376,9 +377,53 @@ fn try_read_safe_pe_version(path: &Path) -> Option<(String, NormalizedVersion)> 
     }
 }
 
+/// Раскрывает переменные среды вида `%VAR%` (например, из `REG_EXPAND_SZ`),
+/// выполняя поиск без учёта регистра.
+pub(crate) fn expand_env_vars(raw: &str) -> String {
+    expand_env_vars_with(raw, |key| {
+        std::env::vars().find_map(|(k, v)| k.eq_ignore_ascii_case(key).then_some(v))
+    })
+}
+
+fn expand_env_vars_with<F>(raw: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('%') else {
+            out.push('%');
+            out.push_str(after_start);
+            return out;
+        };
+        let var_name = &after_start[..end];
+        if !var_name.is_empty() {
+            if let Some(val) = lookup(var_name) {
+                out.push_str(&val);
+                rest = &after_start[end + 1..];
+                continue;
+            }
+        }
+        out.push('%');
+        out.push_str(var_name);
+        out.push('%');
+        rest = &after_start[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn clean_install_dir(raw: Option<&str>) -> Option<PathBuf> {
     raw.map(|s| s.trim().trim_matches('"').trim())
         .filter(|s| !s.is_empty())
+        .map(expand_env_vars)
         .map(PathBuf::from)
 }
 
@@ -393,7 +438,7 @@ fn extract_uninstall_exe_dir(meta: &RegistryEntryMeta) -> Option<PathBuf> {
         let Ok(parsed) = parse_windows_command_line(raw_cmd) else {
             continue;
         };
-        let exe_path = PathBuf::from(&parsed.program);
+        let exe_path = PathBuf::from(expand_env_vars(&parsed.program));
         let exe_name = exe_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -462,14 +507,14 @@ fn lookup_app_paths_exe(process_name: &str) -> Vec<PathBuf> {
         if let Ok(default_val) = key.get_value::<String, _>("") {
             let trimmed = default_val.trim().trim_matches('"');
             if !trimmed.is_empty() {
-                out.push(PathBuf::from(trimmed));
+                out.push(PathBuf::from(expand_env_vars(trimmed)));
             }
         }
         if let Ok(path_dir) = key.get_value::<String, _>("Path") {
             for part in path_dir.split(';') {
                 let trimmed_dir = part.trim().trim_matches('"');
                 if !trimmed_dir.is_empty() {
-                    out.push(PathBuf::from(trimmed_dir).join(clean_proc));
+                    out.push(PathBuf::from(expand_env_vars(trimmed_dir)).join(clean_proc));
                 }
             }
         }
@@ -685,7 +730,7 @@ fn is_fixed_local_file_status(drive_letter: char, full_path: &str) -> LocalExeCh
     use windows_sys::Win32::Storage::FileSystem::{
         GetDriveTypeW, GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
         FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-        INVALID_FILE_ATTRIBUTES,
+        FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
     };
     use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
@@ -703,9 +748,12 @@ fn is_fixed_local_file_status(drive_letter: char, full_path: &str) -> LocalExeCh
         return LocalExeCheck::MissingOrDir;
     }
 
-    let cloud_flags =
-        FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-    if (attrs & cloud_flags) != 0 {
+    // Отсекаем облачные заглушки и reparse points (в т.ч. алиасы WindowsApps и симлинки).
+    let blocked_flags = FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    if (attrs & blocked_flags) != 0 {
         return LocalExeCheck::UnsafeOrRemote;
     }
 
@@ -774,7 +822,7 @@ fn parse_exe_path_from_display_icon(raw: &str) -> Option<PathBuf> {
         trimmed
     };
 
-    let path = PathBuf::from(path_str);
+    let path = PathBuf::from(expand_env_vars(path_str));
     let is_exe = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -901,6 +949,7 @@ mod tests {
             ],
             registry_pattern: None,
             process_name: "BCUninstaller.exe".to_string(),
+            extra_process_names: vec![],
             repo: Some("BCUninstaller/Bulk-Crap-Uninstaller".to_string()),
             installer_mask: "BCUninstaller_*_setup.exe".to_string(),
             installer_exclude: vec![],
@@ -908,7 +957,6 @@ mod tests {
             install_mode: None,
             homepage_url: None,
             source: None,
-            is_secret: false,
         };
 
         let cancel = AtomicBool::new(false);
@@ -1065,6 +1113,22 @@ mod tests {
             extract_version_from_display_name("CopyQ 17.0.0").map(|v| v.0),
             Some("17.0.0".to_string())
         );
+        assert_eq!(
+            extract_version_from_display_name("App 1.2.3.").map(|v| v.0),
+            Some("1.2.3".to_string())
+        );
+    }
+
+    #[test]
+    fn expands_reg_expand_sz_env_vars_case_insensitively() {
+        let expanded = expand_env_vars_with(r"%programfiles%\App\app.exe", |key| {
+            key.eq_ignore_ascii_case("ProgramFiles")
+                .then(|| r"C:\Program Files".to_string())
+        });
+        assert_eq!(expanded, r"C:\Program Files\App\app.exe");
+
+        let untouched = expand_env_vars_with(r"%UNKNOWN_VAR%\app.exe", |_| None);
+        assert_eq!(untouched, r"%UNKNOWN_VAR%\app.exe");
     }
 
     #[test]

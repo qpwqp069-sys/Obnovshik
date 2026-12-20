@@ -38,11 +38,27 @@ impl InstallLock {
     }
 }
 
+/// Результат завершения дочернего процесса установщика или деинсталлятора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessOutcome {
+    Success,
+    RebootRequired,
+    CancelledByUser,
+}
+
+/// Результат успешной установки или обновления программы.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallSuccess {
+    pub tag: String,
+    pub reboot_required: bool,
+}
+
 /// Ошибка конвейера скачивания/установки с отделением отсутствия GitHub-ассета и отмены от прочих сбоев.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallPipelineError {
     GithubAssetMissing { failed_tag: String, message: String },
     Cancelled,
+    CancelledByUser,
     Final(String),
 }
 
@@ -75,7 +91,7 @@ pub async fn download_and_install_sequential(
     install_lock: &InstallLock,
     cancel_registry: &DownloadCancelRegistry,
     app_handle: &AppHandle,
-) -> Result<String, InstallPipelineError> {
+) -> Result<InstallSuccess, InstallPipelineError> {
     let _queue_guard = install_lock.0.lock().await;
 
     let result = execute_install_pipeline(
@@ -89,7 +105,10 @@ pub async fn download_and_install_sequential(
     )
     .await;
 
-    if result.is_ok() {
+    if let Ok(ref ok) = result {
+        let message = ok
+            .reboot_required
+            .then(|| "Требуется перезагрузка компьютера".to_string());
         emit_progress(
             app_handle,
             InstallProgressEvent {
@@ -98,7 +117,7 @@ pub async fn download_and_install_sequential(
                 downloaded_bytes: 0,
                 total_bytes: None,
                 percent: Some(100.0),
-                message: None,
+                message,
                 fallback_tag: None,
                 fallback_version: None,
             },
@@ -116,7 +135,7 @@ async fn execute_install_pipeline(
     download_client: &Client,
     cancel_registry: &DownloadCancelRegistry,
     app_handle: &AppHandle,
-) -> Result<String, InstallPipelineError> {
+) -> Result<InstallSuccess, InstallPipelineError> {
     let explicit_target = target_tag.filter(|t| !t.trim().is_empty());
     let has_explicit_target = explicit_target.is_some();
 
@@ -179,7 +198,10 @@ async fn execute_install_pipeline(
         )
         .await?;
         drop(cancel_reg);
-        return Ok(resolved.tag);
+        return Ok(InstallSuccess {
+            tag: resolved.tag,
+            reboot_required: false,
+        });
     }
 
     let temp_path = build_unique_temp_path(&app.id, &resolved.filename);
@@ -225,10 +247,20 @@ async fn execute_install_pipeline(
         &app.silent_args[..]
     };
 
-    run_installer(&temp_guard.path, effective_args, &app.name)
+    let outcome = run_installer(&temp_guard.path, effective_args, &app.name)
         .await
         .map_err(InstallPipelineError::Final)?;
-    Ok(resolved.tag)
+    match outcome {
+        ProcessOutcome::Success => Ok(InstallSuccess {
+            tag: resolved.tag,
+            reboot_required: false,
+        }),
+        ProcessOutcome::RebootRequired => Ok(InstallSuccess {
+            tag: resolved.tag,
+            reboot_required: true,
+        }),
+        ProcessOutcome::CancelledByUser => Err(InstallPipelineError::CancelledByUser),
+    }
 }
 
 async fn execute_portable_download(
@@ -353,7 +385,7 @@ async fn run_installer(
     installer_path: &Path,
     silent_args: &[String],
     app_name: &str,
-) -> Result<(), String> {
+) -> Result<ProcessOutcome, String> {
     let is_msi = installer_path
         .extension()
         .and_then(|e| e.to_str())
@@ -391,7 +423,7 @@ pub(crate) async fn run_process_with_output(
     is_interactive: bool,
     app_name: &str,
     tool_label: &str,
-) -> Result<(), String> {
+) -> Result<ProcessOutcome, String> {
     let mut command = tokio::process::Command::new(program);
     if !args.is_empty() {
         command.args(args.iter().map(OsStr::new));
@@ -427,24 +459,33 @@ pub(crate) async fn run_process_with_output(
         format!("Ошибка ожидания завершения ({tool_label}) для «{app_name}»: {err}")
     })?;
 
-    match status.code() {
-        Some(0) | Some(3010) => {
+    match classify_process_exit_code(status.code()) {
+        Some(outcome) => {
             abort_reader(stdout_handle);
             abort_reader(stderr_handle);
-            Ok(())
+            Ok(outcome)
         }
-        other_code => {
+        None => {
             let stderr_text = collect_stream_output(stderr_handle).await;
             let stdout_text = collect_stream_output(stdout_handle).await;
             Err(format_process_error(
                 tool_label,
                 action_noun,
                 app_name,
-                other_code,
+                status.code(),
                 &stderr_text,
                 &stdout_text,
             ))
         }
+    }
+}
+
+pub(crate) fn classify_process_exit_code(code: Option<i32>) -> Option<ProcessOutcome> {
+    match code {
+        Some(0) => Some(ProcessOutcome::Success),
+        Some(3010) => Some(ProcessOutcome::RebootRequired),
+        Some(1223) => Some(ProcessOutcome::CancelledByUser),
+        _ => None,
     }
 }
 
@@ -596,5 +637,20 @@ mod tests {
         let network_err = AssetFetchError::Other("Сетевая ошибка при скачивании файла".to_string());
         let mapped_network = map_download_error(network_err, "v7.5.3", true);
         assert!(matches!(mapped_network, InstallPipelineError::Final(_)));
+    }
+
+    #[test]
+    fn classifies_installer_exit_codes_0_3010_and_1223() {
+        assert_eq!(classify_process_exit_code(Some(0)), Some(ProcessOutcome::Success));
+        assert_eq!(
+            classify_process_exit_code(Some(3010)),
+            Some(ProcessOutcome::RebootRequired)
+        );
+        assert_eq!(
+            classify_process_exit_code(Some(1223)),
+            Some(ProcessOutcome::CancelledByUser)
+        );
+        assert_eq!(classify_process_exit_code(Some(1603)), None);
+        assert_eq!(classify_process_exit_code(None), None);
     }
 }

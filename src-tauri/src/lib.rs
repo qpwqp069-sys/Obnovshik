@@ -17,7 +17,7 @@ mod version;
 use commands::{HttpClients, ReleaseNotesCache};
 use github::DownloadCancelRegistry;
 use installer::InstallLock;
-use self_update::SelfUpdateLock;
+use self_update::{SelfUpdateCache, SelfUpdateLock};
 use settings::SettingsState;
 use std::sync::Mutex as StdMutex;
 use tray::TrayRuntimeState;
@@ -158,6 +158,7 @@ pub fn run() {
         .manage(DownloadCancelRegistry::new())
         .manage(settings_state)
         .manage(SelfUpdateLock::new())
+        .manage(SelfUpdateCache::new())
         .manage(TrayRuntimeState::new())
         .manage(managed_mutex)
         .setup(|app| {
@@ -187,9 +188,7 @@ pub fn run() {
             commands::save_app_settings,
             commands::check_self_update,
             commands::start_self_update,
-            commands::cancel_self_update,
-            commands::redeem_promo_code,
-            commands::mark_secret_notice_seen
+            commands::cancel_self_update
         ])
         .run(tauri::generate_context!());
 

@@ -106,43 +106,53 @@ pub struct ReleaseNotesResult {
 }
 
 /// Загружает описание релиза (changelog) из источника программы (GitHub API или официальный фид).
+/// Второй элемент кортежа равен `false`, если запрошенный GitHub-тег вернул 404 и вместо него
+/// загружен `/releases/latest` (нельзя кэшировать под ключом отсутствующего тега).
 pub async fn fetch_release_notes(
     _head_client: &Client,
     download_client: &Client,
     app: &AppConfig,
     known_tag: Option<String>,
     known_version: Option<String>,
-) -> Result<ReleaseNotesResult, String> {
+) -> Result<(ReleaseNotesResult, bool), String> {
     let clean_known_ver = known_version
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
 
     match app.resolved_source()? {
         SourceConfig::Github { repo, .. } => {
-            let (resolved_tag, raw_body, release_url) = fetch_github_release_notes(
-                download_client,
-                &repo,
-                known_tag.as_deref(),
-                &app.name,
-            )
-            .await?;
+            let (resolved_tag, raw_body, release_url, matches_requested) =
+                fetch_github_release_notes(
+                    download_client,
+                    &repo,
+                    known_tag.as_deref(),
+                    &app.name,
+                )
+                .await?;
 
             let body_markdown = strip_html_comments(&raw_body).trim().to_string();
             let is_empty = body_markdown.is_empty();
-            let version = clean_known_ver
-                .or_else(|| {
+            let version = if matches_requested {
+                clean_known_ver.or_else(|| {
                     let t = resolved_tag.trim().to_string();
                     if t.is_empty() { None } else { Some(t) }
                 })
-                .unwrap_or_default();
+            } else {
+                let t = resolved_tag.trim().to_string();
+                if t.is_empty() { clean_known_ver } else { Some(t) }
+            }
+            .unwrap_or_default();
 
-            Ok(ReleaseNotesResult {
-                app_id: app.id.clone(),
-                version,
-                body_markdown,
-                release_url,
-                is_empty,
-            })
+            Ok((
+                ReleaseNotesResult {
+                    app_id: app.id.clone(),
+                    version,
+                    body_markdown,
+                    release_url,
+                    is_empty,
+                },
+                matches_requested,
+            ))
         }
         SourceConfig::TextFeed {
             url,
@@ -177,21 +187,27 @@ pub async fn fetch_release_notes(
                 extract_external_feed_release_notes(&app.id, &url, &body, &version, &homepage);
             let clean_body = body_markdown.trim().to_string();
 
-            Ok(ReleaseNotesResult {
-                app_id: app.id.clone(),
-                version,
-                is_empty: clean_body.is_empty(),
-                body_markdown: clean_body,
-                release_url,
-            })
+            Ok((
+                ReleaseNotesResult {
+                    app_id: app.id.clone(),
+                    version,
+                    is_empty: clean_body.is_empty(),
+                    body_markdown: clean_body,
+                    release_url,
+                },
+                true,
+            ))
         }
-        SourceConfig::HttpRedirect { .. } => Ok(ReleaseNotesResult {
-            app_id: app.id.clone(),
-            version: clean_known_ver.unwrap_or_default(),
-            body_markdown: String::new(),
-            release_url: app.resolve_homepage_url(),
-            is_empty: true,
-        }),
+        SourceConfig::HttpRedirect { .. } => Ok((
+            ReleaseNotesResult {
+                app_id: app.id.clone(),
+                version: clean_known_ver.unwrap_or_default(),
+                body_markdown: String::new(),
+                release_url: app.resolve_homepage_url(),
+                is_empty: true,
+            },
+            true,
+        )),
     }
 }
 
@@ -314,29 +330,35 @@ fn parse_vlc_status_notes(feed_body: &str, version: &str) -> String {
     }
 }
 
+fn find_element_inner_by_class<'a>(html: &'a str, tag: &str, target_class: &str) -> Option<(&'a str, &'a str)> {
+    let pattern = format!(
+        r#"(?is)<{tag}\b[^>]*\bclass\s*=\s*(?:"[^"]*\b{target_class}\b[^"]*"|'[^']*\b{target_class}\b[^']*'|[^\s>]*\b{target_class}\b[^\s>]*)[^>]*>"#
+    );
+    let re = Regex::new(&pattern).ok()?;
+    let open_match = re.find(html)?;
+    let inner_start = &html[open_match.end()..];
+    let close_pattern = format!(r"(?i)</{tag}\s*>");
+    let close_re = Regex::new(&close_pattern).ok()?;
+    let close_match = close_re.find(inner_start)?;
+    let inner = &inner_start[..close_match.start()];
+    let rest = &inner_start[close_match.end()..];
+    Some((inner, rest))
+}
+
 fn parse_wiztree_download_notes(html: &str, base_url: &str) -> String {
-    let Some(h4_start) = html.find("<h4 class=\"log-windows\">") else {
+    let Some((heading_raw, rest_after_h4)) = find_element_inner_by_class(html, "h4", "log-windows")
+    else {
         return String::new();
     };
-    let after_h4 = &html[h4_start + "<h4 class=\"log-windows\">".len()..];
-    let Some(h4_end) = after_h4.find("</h4>") else {
-        return String::new();
-    };
-    let heading_raw = &after_h4[..h4_end];
     let heading_text = html_fragment_to_markdown(heading_raw, None)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
 
-    let rest_after_h4 = &after_h4[h4_end + "</h4>".len()..];
-    let Some(ul_start) = rest_after_h4.find("<ul class=\"log-windows\">") else {
+    let Some((ul_body, _)) = find_element_inner_by_class(rest_after_h4, "ul", "log-windows")
+    else {
         return String::new();
     };
-    let after_ul = &rest_after_h4[ul_start + "<ul class=\"log-windows\">".len()..];
-    let Some(ul_end) = after_ul.find("</ul>") else {
-        return String::new();
-    };
-    let ul_body = &after_ul[..ul_end];
     let base = Url::parse(base_url).ok();
 
     let mut bullets = Vec::new();
@@ -404,7 +426,7 @@ fn html_fragment_to_markdown(fragment: &str, base_url: Option<&Url>) -> String {
             .unwrap_or("")
             .trim_end_matches('/');
 
-        if tag_lower.starts_with("/a") {
+        if tag_name == "/a" {
             if let Some(href_opt) = open_anchor_href.take() {
                 let label = anchor_label.trim();
                 if let Some(clean_https) = resolve_safe_markdown_link(&href_opt, base_url) {
@@ -1029,5 +1051,22 @@ mod tests {
             strip_html_comments("<!-- auto notes -->\n  ").trim(),
             ""
         );
+
+        // Устойчивость к порядку атрибутов/классам и отсутствие ложного закрытия ссылки на `</abbr>`.
+        let reordered_wiz_html = r#"
+          <h4 data-os="win" class='release log-windows active'>WizTree 4.35</h4>
+          <ul id="notes" class="changes log-windows">
+            <li><a href="https://diskanalyzer.com/faq"><abbr title="New Technology File System">NTFS</abbr> scan</a></li>
+          </ul>
+        "#;
+        let (reordered_md, _) = extract_external_feed_release_notes(
+            "wiztree",
+            "https://diskanalyzer.com/download",
+            reordered_wiz_html,
+            "4.35",
+            "https://diskanalyzer.com/",
+        );
+        assert!(reordered_md.contains("### WizTree 4.35"));
+        assert!(reordered_md.contains("- [NTFS scan](https://diskanalyzer.com/faq)"));
     }
 }

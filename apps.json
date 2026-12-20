@@ -116,6 +116,7 @@
     "description": "Распределенная система контроля версий Git и утилиты командной строки.",
     "registry_patterns": ["Git", "Git version *"],
     "process_name": "git.exe",
+    "extra_process_names": ["bash.exe", "mintty.exe"],
     "repo": "git-for-windows/git",
     "installer_mask": "Git-*-64-bit.exe",
     "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCANCEL"]

@@ -9,7 +9,8 @@ const APP_DIR_NAME: &str = "Obnovshik";
 const LEGACY_APP_DIR_NAME: &str = "Обновщик";
 const DOWNLOADS_STATE_FILE: &str = "downloads_state.json";
 const LOG_FILE_NAME: &str = "obnovshik.log";
-const MAX_LOG_BYTES: u64 = 128 * 1024;
+const LOG_BACKUP_FILE_NAME: &str = "obnovshik.log.old";
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
 const MAX_READ_LOG_BYTES: usize = 200 * 1024;
 const MAX_EXPORT_LOG_BYTES: usize = 2 * 1024 * 1024;
 
@@ -56,7 +57,24 @@ fn current_exe_display() -> String {
         .unwrap_or_else(|err| format!("<не удалось определить: {err}>"))
 }
 
-/// Инициализирует сессию логирования на старте приложения, при необходимости ограничивает размер файла
+/// Ротирует лог в `obnovshik.log.old` при достижении `max_bytes`, чтобы не терять записи перед ошибкой.
+fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> bool {
+    let too_large = std::fs::metadata(path)
+        .map(|meta| meta.len() >= max_bytes)
+        .unwrap_or(false);
+    if !too_large {
+        return false;
+    }
+
+    let backup_path = path.with_file_name(LOG_BACKUP_FILE_NAME);
+    if std::fs::rename(path, &backup_path).is_ok() {
+        return true;
+    }
+    // Если переименовать в `.old` не удалось, безопасно обнуляем только после попытки ротации.
+    false
+}
+
+/// Инициализирует сессию логирования на старте приложения, при необходимости ротирует файл в `.old`
 /// и запускает безопасную одноразовую миграцию `downloads_state.json`.
 pub fn init_session() {
     let _ = START_TIME.set(Instant::now());
@@ -70,21 +88,15 @@ pub fn init_session() {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let too_large = std::fs::metadata(&path)
-            .map(|meta| meta.len() >= MAX_LOG_BYTES)
-            .unwrap_or(false);
+        let rotated = rotate_log_if_needed(&path, MAX_LOG_BYTES);
 
-        let file_res = if too_large {
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&path)
-        } else {
-            OpenOptions::new().create(true).append(true).open(&path)
-        };
-
-        if let Ok(mut file) = file_res {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            if rotated {
+                let _ = writeln!(
+                    file,
+                    "--- Предыдущий лог (≥ 1 МБ) перенесён в {LOG_BACKUP_FILE_NAME} ---"
+                );
+            }
             let _ = writeln!(
                 file,
                 "=== Запуск Обновщик v{} (PID {}) ===",
@@ -188,21 +200,14 @@ pub fn log_line(message: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let truncate_needed = std::fs::metadata(&path)
-        .map(|meta| meta.len() >= MAX_LOG_BYTES)
-        .unwrap_or(false);
+    let rotated = rotate_log_if_needed(&path, MAX_LOG_BYTES);
 
-    let mut options = OpenOptions::new();
-    options.create(true).write(true);
-    if truncate_needed {
-        options.truncate(true);
-    } else {
-        options.append(true);
-    }
-
-    if let Ok(mut file) = options.open(&path) {
-        if truncate_needed {
-            let _ = writeln!(file, "--- Лог сброшен из-за превышения лимита 128 КБ ---");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        if rotated {
+            let _ = writeln!(
+                file,
+                "--- Предыдущий лог (≥ 1 МБ) перенесён в {LOG_BACKUP_FILE_NAME} ---"
+            );
         }
         let _ = writeln!(file, "[+{elapsed_ms}мс] {message}");
     }
@@ -675,5 +680,26 @@ mod tests {
         assert!(second_content.contains("отсутствует или пуст"));
         assert!(second_content.contains(&format!("Версия приложения: Обновщик v{}", env!("CARGO_PKG_VERSION"))));
         assert!(!second_content.contains("Ошибка интерфейса"));
+    }
+
+    #[test]
+    fn rotates_log_to_old_backup_instead_of_discarding_history() {
+        let root = TempTestDir::new("rotate-log");
+        let log_path = root.0.join(LOG_FILE_NAME);
+        let backup_path = root.0.join(LOG_BACKUP_FILE_NAME);
+
+        let initial = "x".repeat(200);
+        std::fs::write(&log_path, &initial).expect("write initial log");
+
+        assert!(!rotate_log_if_needed(&log_path, 500));
+        assert!(log_path.exists());
+        assert!(!backup_path.exists());
+
+        assert!(rotate_log_if_needed(&log_path, 100));
+        assert!(!log_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&backup_path).expect("read rotated backup"),
+            initial
+        );
     }
 }

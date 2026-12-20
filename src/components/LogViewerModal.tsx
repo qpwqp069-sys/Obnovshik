@@ -49,6 +49,7 @@ export function LogViewerModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const logBoxRef = useRef<HTMLPreElement>(null);
   const pressedOutsideRef = useRef(false);
+  const closingProgrammaticallyRef = useRef(false);
   const copyTimerRef = useRef<number | null>(null);
 
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
@@ -70,11 +71,13 @@ export function LogViewerModal({
     }
 
     if (isOpen && !dialog.open) {
+      closingProgrammaticallyRef.current = false;
       dialog.returnValue = "";
       setCopyStatus("idle");
       setLiveAnnouncement("");
       dialog.showModal();
     } else if (!isOpen && dialog.open) {
+      closingProgrammaticallyRef.current = true;
       dialog.close();
     }
   }, [isOpen]);
@@ -91,6 +94,10 @@ export function LogViewerModal({
       return;
     }
     dialog.returnValue = "";
+    if (closingProgrammaticallyRef.current) {
+      closingProgrammaticallyRef.current = false;
+      return;
+    }
     onClose();
   };
 

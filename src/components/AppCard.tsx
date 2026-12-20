@@ -87,6 +87,7 @@ function getStatusBadge(app: AppStatusDto): StatusBadgeConfig {
 
 function renderVersionDetails(app: AppStatusDto): string {
   const isDownloadMode = app.install_mode === "download";
+  const rebootSuffix = app.reboot_required ? " · Требуется перезагрузка" : "";
 
   switch (app.status) {
     case "not_installed":
@@ -100,20 +101,20 @@ function renderVersionDetails(app: AppStatusDto): string {
         : "Не найдено в реестре Windows";
     case "unchecked":
       return isDownloadMode
-        ? `Скачано в Загрузки: ${app.installed_version ?? "неизвестно"}`
-        : `Установлена: ${app.installed_version ?? "неизвестно"}`;
+        ? `Скачано в Загрузки: ${app.installed_version ?? "неизвестно"}${rebootSuffix}`
+        : `Установлена: ${app.installed_version ?? "неизвестно"}${rebootSuffix}`;
     case "up_to_date":
       return isDownloadMode
-        ? `Скачано в Загрузки: ${app.installed_version ?? "неизвестно"} · Последняя версия`
-        : `Установлена: ${app.installed_version ?? "неизвестно"} · Последняя версия`;
+        ? `Скачано в Загрузки: ${app.installed_version ?? "неизвестно"} · Последняя версия${rebootSuffix}`
+        : `Установлена: ${app.installed_version ?? "неизвестно"} · Последняя версия${rebootSuffix}`;
     case "update_available":
       return isDownloadMode
-        ? `В Загрузках: ${app.installed_version ?? "?"} → Новая: ${app.latest_version ?? "?"}`
-        : `Установлена: ${app.installed_version ?? "?"} → Новая: ${app.latest_version ?? "?"}`;
+        ? `В Загрузках: ${app.installed_version ?? "?"} → Новая: ${app.latest_version ?? "?"}${rebootSuffix}`
+        : `Установлена: ${app.installed_version ?? "?"} → Новая: ${app.latest_version ?? "?"}${rebootSuffix}`;
     case "error":
       if (app.installed_version) {
         const prefix = isDownloadMode ? "В Загрузках" : "Установлена";
-        return `${prefix}: ${app.installed_version} · Ошибка проверки обновлений`;
+        return `${prefix}: ${app.installed_version} · Ошибка проверки обновлений${rebootSuffix}`;
       }
       return "Не удалось проверить обновления";
   }
@@ -564,7 +565,11 @@ export function AppCard({
             {task.stage === "downloading" && (
               <button
                 type="button"
-                onClick={() => onCancelDownload(app.id)}
+                onClick={() => {
+                  if (!isCancelling) {
+                    onCancelDownload(app.id);
+                  }
+                }}
                 aria-disabled={isCancelling}
                 aria-label={`Отменить скачивание ${app.name}`}
                 className={`win-btn inline-flex min-h-6 shrink-0 items-center rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
@@ -614,7 +619,11 @@ export function AppCard({
               </span>
               <button
                 type="button"
-                onClick={() => onInstallFallback(app.id, fallbackTag)}
+                onClick={() => {
+                  if (!isQueueBusy) {
+                    onInstallFallback(app.id, fallbackTag);
+                  }
+                }}
                 aria-disabled={isQueueBusy}
                 className={`win-btn inline-flex min-h-6 shrink-0 items-center gap-1 rounded px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                   isQueueBusy

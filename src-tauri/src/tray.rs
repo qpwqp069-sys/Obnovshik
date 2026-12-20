@@ -213,23 +213,63 @@ impl TrayRuntimeState {
             return None;
         }
 
-        let summary = if succeeded == 1 && failed == 0 && cancelled == 0 {
-            match single_label {
-                Some(label) => format!("Обновление завершено: {label}"),
-                None => "Обновление программы завершено".to_string(),
-            }
-        } else if succeeded > 0 && failed == 0 && cancelled == 0 {
-            format!("Обновление завершено: успешно обработано программ — {succeeded}")
-        } else if succeeded > 0 && failed > 0 {
-            format!("Фоновые задачи завершены: успешно {succeeded}, ошибок {failed}")
-        } else if failed > 0 {
-            format!("Не удалось завершить задачи в фоне (ошибок: {failed})")
-        } else {
-            "Скачивание в фоне отменено".to_string()
-        };
-
-        Some(summary)
+        Some(format_completion_summary(
+            succeeded,
+            failed,
+            cancelled,
+            single_label.as_deref(),
+        ))
     }
+}
+
+pub(crate) fn format_completion_summary(
+    succeeded: usize,
+    failed: usize,
+    cancelled: usize,
+    single_label: Option<&str>,
+) -> String {
+    if succeeded == 1 && failed == 0 && cancelled == 0 {
+        return match single_label {
+            Some(label) if label.starts_with("удаление ") => {
+                let app_name = label.trim_start_matches("удаление ").trim();
+                format!("Удаление завершено: {app_name}")
+            }
+            Some(label) => format!("Обновление завершено: {label}"),
+            None => "Операция с программой завершена".to_string(),
+        };
+    }
+
+    if succeeded > 0 && failed == 0 && cancelled == 0 {
+        return format!("Обновление завершено: успешно обработано программ — {succeeded}");
+    }
+
+    if succeeded > 0 && failed == 0 && cancelled > 0 {
+        return format!(
+            "Фоновые задачи завершены: успешно {succeeded}, отменено {cancelled}"
+        );
+    }
+
+    if succeeded > 0 && failed > 0 && cancelled > 0 {
+        return format!(
+            "Фоновые задачи завершены: успешно {succeeded}, ошибок {failed}, отменено {cancelled}"
+        );
+    }
+
+    if succeeded > 0 && failed > 0 {
+        return format!("Фоновые задачи завершены: успешно {succeeded}, ошибок {failed}");
+    }
+
+    if failed > 0 && cancelled > 0 {
+        return format!(
+            "Фоновые задачи завершены: ошибок {failed}, отменено {cancelled}"
+        );
+    }
+
+    if failed > 0 {
+        return format!("Не удалось завершить задачи в фоне (ошибок: {failed})");
+    }
+
+    "Скачивание в фоне отменено".to_string()
 }
 
 /// RAII-счётчик активной операции на бэкенде; при освобождении проверяет завершение фоновых задач в трее.
@@ -461,5 +501,38 @@ fn release_app_mutex(app_handle: &AppHandle) {
 pub fn update_tray_activity_tooltip(app_handle: &AppHandle, status: Option<String>) {
     if let Some(tray_state) = app_handle.try_state::<TrayRuntimeState>() {
         tray_state.set_activity_tooltip(status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_tray_completion_summaries_accurately() {
+        assert_eq!(
+            format_completion_summary(1, 0, 0, Some("7-Zip 26.06")),
+            "Обновление завершено: 7-Zip 26.06"
+        );
+        assert_eq!(
+            format_completion_summary(1, 0, 0, Some("удаление 7-Zip")),
+            "Удаление завершено: 7-Zip"
+        );
+        assert_eq!(
+            format_completion_summary(2, 0, 1, None),
+            "Фоновые задачи завершены: успешно 2, отменено 1"
+        );
+        assert_eq!(
+            format_completion_summary(2, 1, 1, None),
+            "Фоновые задачи завершены: успешно 2, ошибок 1, отменено 1"
+        );
+        assert_eq!(
+            format_completion_summary(0, 1, 1, None),
+            "Фоновые задачи завершены: ошибок 1, отменено 1"
+        );
+        assert_eq!(
+            format_completion_summary(0, 0, 1, None),
+            "Скачивание в фоне отменено"
+        );
     }
 }
