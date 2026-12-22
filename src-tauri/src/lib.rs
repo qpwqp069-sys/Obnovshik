@@ -10,6 +10,7 @@ mod registry;
 mod self_update;
 mod settings;
 mod sources;
+mod translate;
 mod tray;
 mod uninstaller;
 mod version;
@@ -20,6 +21,7 @@ use installer::InstallLock;
 use self_update::{SelfUpdateCache, SelfUpdateLock};
 use settings::SettingsState;
 use std::sync::Mutex as StdMutex;
+use translate::TranslationCache;
 use tray::TrayRuntimeState;
 
 const APP_MUTEX_NAME: &str = "ObnovshikAppMutex";
@@ -147,13 +149,27 @@ pub fn run() {
         }
     };
 
+    let translate = match translate::create_translate_client() {
+        Ok(client) => client,
+        Err(err) => {
+            logger::log_line(&err);
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    };
+
     let managed_mutex = ManagedAppMutex::acquire_default();
     let settings_state = SettingsState::load_or_default();
     logger::log_line("HTTP-клиенты, настройки и мьютекс инициализированы, запуск окна Tauri");
 
     let app_result = tauri::Builder::default()
-        .manage(HttpClients { head, download })
+        .manage(HttpClients {
+            head,
+            download,
+            translate,
+        })
         .manage(ReleaseNotesCache::new())
+        .manage(TranslationCache::new())
         .manage(InstallLock::new())
         .manage(DownloadCancelRegistry::new())
         .manage(settings_state)
@@ -180,6 +196,7 @@ pub fn run() {
             commands::read_app_log,
             commands::export_log_to_downloads,
             commands::get_release_notes,
+            commands::translate_release_notes,
             commands::cancel_download,
             commands::cancel_all_downloads,
             commands::begin_task_batch,

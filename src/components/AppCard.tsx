@@ -11,6 +11,8 @@ import {
   FileText,
   FolderOpen,
   HardDrive,
+  Info,
+  Languages,
   Loader2,
   RotateCcw,
   Trash2,
@@ -20,9 +22,10 @@ import type {
   AppStatusDto,
   AppTaskState,
   ReleaseNotesState,
+  TranslationState,
   UpdateStatus,
 } from "../types/app";
-import { MarkdownNotes } from "./MarkdownNotes";
+import { MarkdownNotes, shouldShowTranslateButton } from "./MarkdownNotes";
 
 interface AppCardProps {
   app: AppStatusDto;
@@ -32,6 +35,7 @@ interface AppCardProps {
   isExportingLog: boolean;
   isNotesOpen: boolean;
   notesState?: ReleaseNotesState;
+  translationState?: TranslationState;
   onInstallOrUpdate: (appId: string) => void;
   onCancelDownload: (appId: string) => void;
   onInstallFallback: (appId: string, fallbackTag: string) => void;
@@ -42,6 +46,9 @@ interface AppCardProps {
   onDownloadLog: (errorMessage: string) => void;
   onToggleNotes: (app: AppStatusDto) => void;
   onRetryNotes: (app: AppStatusDto) => void;
+  onToggleTranslate: (app: AppStatusDto, sourceMarkdown: string) => void;
+  onRetryTranslate: (app: AppStatusDto, sourceMarkdown: string) => void;
+  onOpenInGoogleTranslate: (sourceMarkdown: string) => void;
 }
 
 interface StatusBadgeConfig {
@@ -154,6 +161,7 @@ export function AppCard({
   isExportingLog,
   isNotesOpen,
   notesState,
+  translationState,
   onInstallOrUpdate,
   onCancelDownload,
   onInstallFallback,
@@ -164,6 +172,9 @@ export function AppCard({
   onDownloadLog,
   onToggleNotes,
   onRetryNotes,
+  onToggleTranslate,
+  onRetryTranslate,
+  onOpenInGoogleTranslate,
 }: AppCardProps) {
   const [confirmDeleteArmed, setConfirmDeleteArmed] = useState(false);
   const [panelHidden, setPanelHidden] = useState(!isNotesOpen);
@@ -502,31 +513,125 @@ export function AppCard({
                     </button>
                   </div>
                 ) : (
-                  <div className="space-y-2.5">
-                    <div className="max-h-60 overflow-y-auto pr-1.5">
-                      <MarkdownNotes
-                        markdown={notesState.data.body_markdown}
-                        onOpenExternalUrl={onOpenHomepage}
-                      />
-                    </div>
-                    <div className="flex items-center justify-between border-t border-[#2c2c2c] pt-2 text-[11px] text-[#9c9c9c]">
-                      <span className="tabular-nums">
-                        Версия {notesState.data.version || app.latest_version || ""}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onOpenHomepage(
-                            notesState.data?.release_url || resolveFallbackReleaseUrl(app)
-                          )
-                        }
-                        className="inline-flex cursor-pointer items-center gap-1 text-[#9c9c9c] transition-colors hover:text-[#60cdff] hover:underline"
-                      >
-                        <span>Открыть релиз в браузере</span>
-                        <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
+                  (() => {
+                    const sourceMarkdown = notesState.data.body_markdown;
+                    const showTranslateBtn = shouldShowTranslateButton(sourceMarkdown);
+                    const isTranslating = translationState?.status === "loading";
+                    const isShowingTranslated =
+                      translationState?.status === "translated" &&
+                      translationState.showTranslated &&
+                      Boolean(translationState.translatedText);
+                    const displayedMarkdown = isShowingTranslated
+                      ? (translationState.translatedText ?? sourceMarkdown)
+                      : sourceMarkdown;
+
+                    return (
+                      <div className="space-y-2.5">
+                        {showTranslateBtn && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#2c2c2c] pb-2">
+                            <span className="text-[11px] font-medium text-[#9c9c9c]">
+                              {isShowingTranslated ? "Перевод списка изменений" : "Список изменений"}
+                            </span>
+                            <button
+                              type="button"
+                              aria-disabled={isTranslating}
+                              aria-busy={isTranslating}
+                              onClick={() => {
+                                if (!isTranslating) {
+                                  onToggleTranslate(app, sourceMarkdown);
+                                }
+                              }}
+                              className={`win-btn inline-flex min-h-6 shrink-0 items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                isTranslating
+                                  ? "cursor-default border-[#3a3a3a] bg-[#262626] text-[#909090]"
+                                  : isShowingTranslated
+                                    ? "cursor-pointer border-[#2a5e78] bg-[#152d3a] text-[#60cdff] hover:bg-[#1c3949]"
+                                    : "cursor-pointer border-[#454545] bg-[#2a2a2a] text-[#e6e6e6] hover:border-[#2a5e78] hover:text-[#60cdff]"
+                              }`}
+                            >
+                              {isTranslating ? (
+                                <Loader2
+                                  className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Languages className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              )}
+                              <span>
+                                {isTranslating
+                                  ? "Перевод…"
+                                  : isShowingTranslated
+                                    ? "Показать оригинал"
+                                    : "Перевести"}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+
+                        {isShowingTranslated && (
+                          <p className="flex items-start gap-1.5 rounded border border-[#323232] bg-[#242424] px-2 py-1.5 text-[11px] leading-snug text-[#9c9c9c]">
+                            <Info className="mt-0.5 h-3 w-3 shrink-0 text-[#8a8a8a]" aria-hidden="true" />
+                            <span>
+                              Автоперевод (Google Переводчик) — технические термины и отдельные фразы могут быть переведены неточно.
+                            </span>
+                          </p>
+                        )}
+
+                        {translationState?.status === "error" && (
+                          <div
+                            role="status"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#614a22] bg-[#2e2416] px-2.5 py-1.5 text-[11px] text-[#f0d399]"
+                          >
+                            <span title={translationState.errorMessage}>
+                              Не удалось перевести автоматически
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => onOpenInGoogleTranslate(sourceMarkdown)}
+                                className="win-btn inline-flex min-h-6 cursor-pointer items-center gap-1 rounded border border-[#785c2a] bg-[#3d301d] px-2 py-0.5 text-[11px] font-medium text-[#ffe6b3] transition-colors hover:bg-[#4a3a23]"
+                              >
+                                <span>Открыть в Google Переводчике</span>
+                                <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onRetryTranslate(app, sourceMarkdown)}
+                                className="win-btn inline-flex min-h-6 cursor-pointer items-center gap-1 rounded border border-[#454545] bg-[#2a2a2a] px-2 py-0.5 text-[11px] font-medium text-[#e6e6e6] transition-colors hover:bg-[#343434]"
+                              >
+                                <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>Повторить</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="max-h-60 overflow-y-auto pr-1.5">
+                          <MarkdownNotes
+                            markdown={displayedMarkdown}
+                            onOpenExternalUrl={onOpenHomepage}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between border-t border-[#2c2c2c] pt-2 text-[11px] text-[#9c9c9c]">
+                          <span className="tabular-nums">
+                            Версия {notesState.data.version || app.latest_version || ""}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenHomepage(
+                                notesState.data?.release_url || resolveFallbackReleaseUrl(app)
+                              )
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 text-[#9c9c9c] transition-colors hover:text-[#60cdff] hover:underline"
+                          >
+                            <span>Открыть релиз в браузере</span>
+                            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()
                 )
               ) : (
                 <div

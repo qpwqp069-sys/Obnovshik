@@ -36,7 +36,29 @@ import type {
   SelfUpdateTaskState,
   ToastItem,
   ToastVariant,
+  TranslationState,
 } from "./types/app";
+
+const GOOGLE_TRANSLATE_URL_TEXT_LIMIT = 1500;
+
+function legacyCopyText(text: string): boolean {
+  const previousFocus = document.activeElement as HTMLElement | null;
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.setAttribute("readonly", "");
+  field.style.cssText =
+    "position:fixed;inset-block-start:0;inset-inline-start:0;opacity:0;pointer-events:none;";
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    previousFocus?.focus({ preventScroll: true });
+  }
+}
 
 function buildNotesVersionKey(app: AppStatusDto): string {
   return `${app.latest_tag ?? ""}::${app.latest_version ?? ""}`;
@@ -172,7 +194,7 @@ export function App() {
   const [processCloseError, setProcessCloseError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const [appVersion, setAppVersion] = useState("1.4.2");
+  const [appVersion, setAppVersion] = useState("1.5.0");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
@@ -192,6 +214,7 @@ export function App() {
   const [logExportError, setLogExportError] = useState<string | null>(null);
   const [expandedNotesById, setExpandedNotesById] = useState<Record<string, boolean>>({});
   const [releaseNotesById, setReleaseNotesById] = useState<Record<string, ReleaseNotesState>>({});
+  const [translationsById, setTranslationsById] = useState<Record<string, TranslationState>>({});
 
   const queueRef = useRef<QueuedInstallTask[]>([]);
   const queueBusyRef = useRef(false);
@@ -208,6 +231,9 @@ export function App() {
   const releaseNotesRef = useRef<Record<string, ReleaseNotesState>>({});
   const expandedNotesRef = useRef<Record<string, boolean>>({});
   const notesRequestSeqRef = useRef<Record<string, number>>({});
+  const translationsRef = useRef<Record<string, TranslationState>>({});
+  const translationRequestSeqRef = useRef<Record<string, number>>({});
+  const translationInFlightRef = useRef<Set<string>>(new Set());
   const selfUpdateCheckBusyRef = useRef(false);
   const selfUpdateBusyRef = useRef(false);
 
@@ -222,6 +248,10 @@ export function App() {
   useEffect(() => {
     expandedNotesRef.current = expandedNotesById;
   }, [expandedNotesById]);
+
+  useEffect(() => {
+    translationsRef.current = translationsById;
+  }, [translationsById]);
 
   useEffect(() => {
     appsRef.current = apps;
@@ -796,6 +826,20 @@ export function App() {
         }
         return next;
       });
+      setTranslationsById((prev) => {
+        const next: Record<string, TranslationState> = {};
+        for (const item of data) {
+          const existing = prev[item.id];
+          if (
+            existing &&
+            item.status === "update_available" &&
+            existing.versionKey === buildNotesVersionKey(item)
+          ) {
+            next[item.id] = existing;
+          }
+        }
+        return next;
+      });
       setTaskStates((prev) => {
         const next: Record<string, AppTaskState> = {};
         for (const [id, st] of Object.entries(prev)) {
@@ -1062,6 +1106,133 @@ export function App() {
       void loadReleaseNotesForApp(app, true);
     },
     [loadReleaseNotesForApp]
+  );
+
+  const requestTranslation = useCallback(
+    async (app: AppStatusDto, sourceMarkdown: string, forceRetry: boolean) => {
+      const versionKey = buildNotesVersionKey(app);
+      if (translationInFlightRef.current.has(app.id)) {
+        return;
+      }
+
+      const existing = translationsRef.current[app.id];
+      if (
+        !forceRetry &&
+        existing &&
+        existing.versionKey === versionKey &&
+        existing.status === "translated" &&
+        existing.translatedText
+      ) {
+        const nextShow = !existing.showTranslated;
+        setTranslationsById((prev) => ({
+          ...prev,
+          [app.id]: {
+            ...existing,
+            showTranslated: nextShow,
+          },
+        }));
+        return;
+      }
+
+      translationInFlightRef.current.add(app.id);
+      const nextSeq = (translationRequestSeqRef.current[app.id] ?? 0) + 1;
+      translationRequestSeqRef.current[app.id] = nextSeq;
+
+      setTranslationsById((prev) => ({
+        ...prev,
+        [app.id]: {
+          status: "loading",
+          versionKey,
+          showTranslated: false,
+        },
+      }));
+
+      try {
+        const translatedText = await invoke<string>("translate_release_notes", {
+          appId: app.id,
+          versionKey,
+          text: sourceMarkdown,
+        });
+        if (translationRequestSeqRef.current[app.id] === nextSeq) {
+          setTranslationsById((prev) => ({
+            ...prev,
+            [app.id]: {
+              status: "translated",
+              versionKey,
+              showTranslated: true,
+              translatedText,
+            },
+          }));
+        }
+      } catch (err) {
+        if (translationRequestSeqRef.current[app.id] === nextSeq) {
+          const message =
+            typeof err === "string"
+              ? err
+              : err instanceof Error && err.message
+                ? err.message
+                : "Не удалось перевести автоматически";
+          setTranslationsById((prev) => ({
+            ...prev,
+            [app.id]: {
+              status: "error",
+              versionKey,
+              showTranslated: false,
+              errorMessage: message,
+            },
+          }));
+        }
+      } finally {
+        translationInFlightRef.current.delete(app.id);
+      }
+    },
+    []
+  );
+
+  const handleToggleTranslate = useCallback(
+    (app: AppStatusDto, sourceMarkdown: string) => {
+      void requestTranslation(app, sourceMarkdown, false);
+    },
+    [requestTranslation]
+  );
+
+  const handleRetryTranslate = useCallback(
+    (app: AppStatusDto, sourceMarkdown: string) => {
+      void requestTranslation(app, sourceMarkdown, true);
+    },
+    [requestTranslation]
+  );
+
+  const handleOpenInGoogleTranslate = useCallback(
+    async (sourceMarkdown: string) => {
+      if (sourceMarkdown.length <= GOOGLE_TRANSLATE_URL_TEXT_LIMIT) {
+        const url = `https://translate.google.com/?sl=auto&tl=ru&text=${encodeURIComponent(sourceMarkdown)}`;
+        await handleOpenHomepage(url);
+        return;
+      }
+
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(sourceMarkdown);
+        copied = true;
+      } catch {
+        copied = legacyCopyText(sourceMarkdown);
+      }
+
+      await handleOpenHomepage("https://translate.google.com/?sl=auto&tl=ru");
+      if (copied) {
+        pushToast(
+          "Текст слишком длинный — скопирован в буфер обмена, просто нажмите Ctrl+V в переводчике",
+          "neutral"
+        );
+      } else {
+        pushToast(
+          "Текст слишком длинный — не удалось скопировать автоматически, скопируйте вручную и нажмите Ctrl+V",
+          "neutral"
+        );
+      }
+    },
+    [handleOpenHomepage, pushToast]
   );
 
   const handleOpenLogModal = useCallback(async (contextError?: string | null) => {
@@ -1517,10 +1688,16 @@ export function App() {
           ) : (
             <ul className="space-y-2.5">
               {filteredApps.map((app) => {
+                const versionKey = buildNotesVersionKey(app);
                 const candidateNotes = releaseNotesById[app.id];
                 const matchingNotes =
-                  candidateNotes?.versionKey === buildNotesVersionKey(app)
+                  candidateNotes?.versionKey === versionKey
                     ? candidateNotes
+                    : undefined;
+                const candidateTranslation = translationsById[app.id];
+                const matchingTranslation =
+                  candidateTranslation?.versionKey === versionKey
+                    ? candidateTranslation
                     : undefined;
                 return (
                   <AppCard
@@ -1532,6 +1709,7 @@ export function App() {
                     isExportingLog={isExportingLog}
                     isNotesOpen={Boolean(expandedNotesById[app.id])}
                     notesState={matchingNotes}
+                    translationState={matchingTranslation}
                     onInstallOrUpdate={(id) => enqueueApps([id])}
                     onCancelDownload={(id) => void handleCancelDownload(id)}
                     onInstallFallback={(id, fallbackTag) =>
@@ -1544,6 +1722,15 @@ export function App() {
                     onDownloadLog={(errorMsg) => void handleDownloadLog(errorMsg)}
                     onToggleNotes={(targetApp) => handleToggleNotes(targetApp)}
                     onRetryNotes={(targetApp) => handleRetryNotes(targetApp)}
+                    onToggleTranslate={(targetApp, srcText) =>
+                      handleToggleTranslate(targetApp, srcText)
+                    }
+                    onRetryTranslate={(targetApp, srcText) =>
+                      handleRetryTranslate(targetApp, srcText)
+                    }
+                    onOpenInGoogleTranslate={(srcText) =>
+                      void handleOpenInGoogleTranslate(srcText)
+                    }
                   />
                 );
               })}

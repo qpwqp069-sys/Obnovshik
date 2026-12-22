@@ -396,6 +396,25 @@ export function renderInline(
   return nodes;
 }
 
+/**
+ * Возвращает `true`, если текст не пустой и содержит мало кириллицы (< 15% от всех букв),
+ * без учёта блоков кода, инлайн-кода и HTTPS-ссылок.
+ */
+export function shouldShowTranslateButton(markdown: string): boolean {
+  const withoutCodeAndUrls = markdown
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/`[^`]*`/g, " ")
+    .replace(/https?:\/\/\S+/gi, " ");
+  const allLetters = withoutCodeAndUrls.match(/\p{L}/gu);
+  if (!allLetters || allLetters.length === 0) {
+    return false;
+  }
+  const cyrillicLetters = withoutCodeAndUrls.match(/\p{Script=Cyrillic}/gu);
+  const cyrillicCount = cyrillicLetters ? cyrillicLetters.length : 0;
+  return cyrillicCount / allLetters.length < 0.15;
+}
+
 export function MarkdownNotes({ markdown, onOpenExternalUrl }: MarkdownNotesProps) {
   const blocks = parseBlocks(markdown);
 

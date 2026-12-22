@@ -135,3 +135,11 @@ export interface ReleaseNotesState {
   data?: ReleaseNotesDto;
   errorMessage?: string;
 }
+
+export interface TranslationState {
+  status: "loading" | "translated" | "error";
+  versionKey: string;
+  showTranslated: boolean;
+  translatedText?: string;
+  errorMessage?: string;
+}

@@ -13,7 +13,22 @@ describe("MarkdownNotes", () => {
     });
 
     try {
-      const { MarkdownNotes } = await server.ssrLoadModule("/src/components/MarkdownNotes.tsx");
+      const { MarkdownNotes, shouldShowTranslateButton } = await server.ssrLoadModule(
+        "/src/components/MarkdownNotes.tsx"
+      );
+
+      assert.equal(shouldShowTranslateButton("Fixed a bug in parser and improved speed."), true);
+      assert.equal(
+        shouldShowTranslateButton("Исправлена ошибка в парсере и ускорена загрузка."),
+        false
+      );
+      assert.equal(shouldShowTranslateButton("```powershell\nnpm run build\n```"), false);
+      assert.equal(
+        shouldShowTranslateButton(
+          "Исправлен баг `handleCancelDownload` и ссылка https://github.com/qpwqp069-sys/Obnovshik"
+        ),
+        false
+      );
 
       const wikiHtml = renderToStaticMarkup(
         createElement(MarkdownNotes, {

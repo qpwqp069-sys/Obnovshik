@@ -16,6 +16,7 @@ use crate::self_update::{
 };
 use crate::settings::{AppSettings, SettingsState};
 use crate::sources::{check_latest_version, fetch_release_notes, ReleaseNotesResult};
+use crate::translate::{translate_release_notes_cached, TranslationCache};
 use crate::tray::{update_tray_activity_tooltip, ActiveOpGuard, TrayRuntimeState};
 use crate::uninstaller::run_registry_uninstall;
 use crate::version::normalize_version;
@@ -34,10 +35,11 @@ const REGISTRY_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 const UNINSTALL_VERIFY_ATTEMPTS: usize = 60;
 const UNINSTALL_VERIFY_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Клиенты HTTP для HEAD-запросов без редиректов и управляемого скачивания/чтения фидов.
+/// Клиенты HTTP для HEAD-запросов без редиректов, управляемого скачивания/чтения фидов и перевода.
 pub struct HttpClients {
     pub head: Client,
     pub download: Client,
+    pub translate: Client,
 }
 
 /// Кэш описаний релизов (Release Notes) в памяти на время текущей сессии приложения.
@@ -737,6 +739,24 @@ async fn store_release_notes_in_cache(
             build_release_notes_cache_key(app_id, None, Some(notes.version.as_str()));
         cache.insert(resolved_key, notes).await;
     }
+}
+
+/// Переводит список изменений (Release Notes) на русский язык через Google Translate с кэшированием на сессию.
+#[tauri::command]
+pub async fn translate_release_notes(
+    app_id: String,
+    version_key: String,
+    text: String,
+    clients: tauri::State<'_, HttpClients>,
+    cache: tauri::State<'_, TranslationCache>,
+) -> Result<String, String> {
+    let translated =
+        translate_release_notes_cached(&clients.translate, cache.inner(), &app_id, &version_key, &text)
+            .await?;
+    logger::log_line(&format!(
+        "Переведён список изменений для \"{app_id}\" (ключ: {version_key})"
+    ));
+    Ok(translated)
 }
 
 /// Безопасно открывает внешнюю HTTPS-ссылку в системном браузере по умолчанию (без shell-инъекций).

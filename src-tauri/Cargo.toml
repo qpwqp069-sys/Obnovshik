@@ -1,6 +1,6 @@
 [package]
 name = "obnovshik"
-version = "1.4.2"
+version = "1.5.0"
 description = "Минималистичный менеджер обновлений программ для Windows"
 authors = ["Obnovshik"]
 edition = "2021"
