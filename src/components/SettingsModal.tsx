@@ -176,12 +176,12 @@ export function SettingsModal({
               <Settings className="h-4 w-4" aria-hidden="true" />
             </div>
             <div className="min-w-0">
-              <h1
+              <h2
                 id="settings-modal-title"
                 className="truncate text-base font-semibold text-[#f5f5f5]"
               >
                 Настройки
-              </h1>
+              </h2>
               <p className="truncate text-xs text-[#9c9c9c] tabular-nums">
                 Обновщик v{displayVersion}
               </p>
@@ -210,22 +210,29 @@ export function SettingsModal({
           )}
 
           <section className="space-y-3 rounded-lg border border-[#343434] bg-[#1e1e1e] p-4">
-            <h2 className="text-sm font-semibold text-[#f3f3f3]">
+            <h3 className="text-sm font-semibold text-[#f3f3f3]">
               Обновление Обновщика
-            </h2>
+            </h3>
 
-            <label className="flex cursor-pointer items-center gap-2.5 text-xs text-[#e2e2e2] select-none">
+            <label
+              className={`flex items-center gap-2.5 text-xs text-[#e2e2e2] select-none ${
+                isSavingSettings ? "cursor-default opacity-75" : "cursor-pointer"
+              }`}
+            >
               <input
                 type="checkbox"
                 checked={settings.auto_check_updates}
-                disabled={isSavingSettings}
-                onChange={(e) =>
+                aria-disabled={isSavingSettings}
+                onChange={(e) => {
+                  if (isSavingSettings) {
+                    return;
+                  }
                   onUpdateSettings({
                     ...settings,
                     auto_check_updates: e.target.checked,
-                  })
-                }
-                className="h-4 w-4 shrink-0 cursor-pointer rounded"
+                  });
+                }}
+                className="h-4 w-4 shrink-0 cursor-pointer rounded aria-disabled:cursor-default"
               />
               <span>Проверять обновления при запуске</span>
             </label>
@@ -344,7 +351,9 @@ export function SettingsModal({
                   </div>
                 )}
 
-                {selfUpdateTask?.stage === "failed" && selfUpdateTask.message && (
+                {!isCheckingSelfUpdate &&
+                  selfUpdateTask?.stage === "failed" &&
+                  selfUpdateTask.message && (
                   <div
                     role="alert"
                     className="flex flex-col gap-2 rounded-md border border-[#6b343d] bg-[#3a1f24] px-3 py-2 text-xs break-words text-[#ffb3ba]"
@@ -368,13 +377,14 @@ export function SettingsModal({
 
                 {selfUpdateInfo.release_notes.trim() ? (
                   <div className="space-y-1.5">
-                    <h3 className="text-xs font-medium text-[#cfcfcf] tabular-nums">
+                    <p className="text-xs font-medium text-[#cfcfcf] tabular-nums">
                       Что нового в v{latestVer}
-                    </h3>
+                    </p>
                     <div className="max-h-48 overflow-y-auto rounded-md border border-[#323232] bg-[#161616] p-3">
                       <MarkdownNotes
                         markdown={selfUpdateInfo.release_notes}
                         onOpenExternalUrl={onOpenExternalUrl}
+                        baseHeadingLevel={4}
                       />
                     </div>
                   </div>
@@ -388,37 +398,45 @@ export function SettingsModal({
           </section>
 
           <section className="space-y-3.5 rounded-lg border border-[#343434] bg-[#1e1e1e] p-4">
-            <h2 className="text-sm font-semibold text-[#f3f3f3]">
+            <h3 className="text-sm font-semibold text-[#f3f3f3]">
               Фоновый режим и трей
-            </h2>
+            </h3>
 
             <fieldset className="space-y-2 border-0 p-0">
               <legend className="text-xs font-medium text-[#cfcfcf]">
                 При закрытии окна (когда нет активных загрузок)
               </legend>
               <div className="space-y-1.5 pt-1">
-                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-[#e2e2e2] select-none">
+                <label
+                  className={`flex items-center gap-2.5 text-xs text-[#e2e2e2] select-none ${
+                    isSavingSettings ? "cursor-default opacity-75" : "cursor-pointer"
+                  }`}
+                >
                   <input
                     type="radio"
                     name="close-behavior"
                     value="exit"
                     checked={settings.close_behavior === "exit"}
-                    disabled={isSavingSettings}
+                    aria-disabled={isSavingSettings}
                     onChange={() => handleCloseBehaviorChange("exit")}
-                    className="h-4 w-4 shrink-0 cursor-pointer"
+                    className="h-4 w-4 shrink-0 cursor-pointer aria-disabled:cursor-default"
                   />
                   <span>Закрывать программу</span>
                 </label>
 
-                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-[#e2e2e2] select-none">
+                <label
+                  className={`flex items-center gap-2.5 text-xs text-[#e2e2e2] select-none ${
+                    isSavingSettings ? "cursor-default opacity-75" : "cursor-pointer"
+                  }`}
+                >
                   <input
                     type="radio"
                     name="close-behavior"
                     value="minimize_to_tray"
                     checked={settings.close_behavior === "minimize_to_tray"}
-                    disabled={isSavingSettings}
+                    aria-disabled={isSavingSettings}
                     onChange={() => handleCloseBehaviorChange("minimize_to_tray")}
-                    className="h-4 w-4 shrink-0 cursor-pointer"
+                    className="h-4 w-4 shrink-0 cursor-pointer aria-disabled:cursor-default"
                   />
                   <span>Сворачивать в трей</span>
                 </label>
@@ -433,28 +451,36 @@ export function SettingsModal({
                 После завершения фоновых задач в трее
               </legend>
               <div className="space-y-1.5 pt-1">
-                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-[#e2e2e2] select-none">
+                <label
+                  className={`flex items-center gap-2.5 text-xs text-[#e2e2e2] select-none ${
+                    isSavingSettings ? "cursor-default opacity-75" : "cursor-pointer"
+                  }`}
+                >
                   <input
                     type="radio"
                     name="tray-completion-behavior"
                     value="notify_only"
                     checked={settings.tray_completion_behavior === "notify_only"}
-                    disabled={isSavingSettings}
+                    aria-disabled={isSavingSettings}
                     onChange={() => handleTrayCompletionChange("notify_only")}
-                    className="h-4 w-4 shrink-0 cursor-pointer"
+                    className="h-4 w-4 shrink-0 cursor-pointer aria-disabled:cursor-default"
                   />
                   <span>Отправить уведомление Windows</span>
                 </label>
 
-                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-[#e2e2e2] select-none">
+                <label
+                  className={`flex items-center gap-2.5 text-xs text-[#e2e2e2] select-none ${
+                    isSavingSettings ? "cursor-default opacity-75" : "cursor-pointer"
+                  }`}
+                >
                   <input
                     type="radio"
                     name="tray-completion-behavior"
                     value="notify_and_exit"
                     checked={settings.tray_completion_behavior === "notify_and_exit"}
-                    disabled={isSavingSettings}
+                    aria-disabled={isSavingSettings}
                     onChange={() => handleTrayCompletionChange("notify_and_exit")}
-                    className="h-4 w-4 shrink-0 cursor-pointer"
+                    className="h-4 w-4 shrink-0 cursor-pointer aria-disabled:cursor-default"
                   />
                   <span>Отправить уведомление и автоматически закрыть программу</span>
                 </label>

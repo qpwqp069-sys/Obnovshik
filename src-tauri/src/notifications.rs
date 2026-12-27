@@ -1,40 +1,83 @@
 use crate::logger;
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const APP_USER_MODEL_ID: &str = "com.obnovshik.updater";
 const APP_DISPLAY_NAME: &str = "Обновщик";
 const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 
-static REGISTRY_INIT: OnceLock<()> = OnceLock::new();
+static REGISTRY_INIT: AtomicBool = AtomicBool::new(false);
+#[cfg(any(windows, test))]
+static ICON_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Однократно подготавливает локальную PNG-иконку и регистрацию `AppUserModelId` в реестре,
+/// Подготавливает локальную PNG-иконку и регистрацию `AppUserModelId` в реестре,
 /// чтобы нативные уведомления Windows 10/11 отображались от имени «Обновщик».
+/// При временной ошибке регистрации повторная попытка выполнится при следующем уведомлении.
 pub fn ensure_registered() {
-    REGISTRY_INIT.get_or_init(|| {
-        if let Err(err) = register_aumid_in_hkcu() {
+    if REGISTRY_INIT.load(Ordering::Acquire) {
+        return;
+    }
+
+    match register_aumid_in_hkcu() {
+        Ok(()) => {
+            REGISTRY_INIT.store(true, Ordering::Release);
+        }
+        Err(err) => {
             logger::log_line(&format!(
                 "Предупреждение: не удалось зарегистрировать AppUserModelId для уведомлений Windows: {err}"
             ));
         }
-    });
+    }
 }
 
 #[cfg(windows)]
 fn ensure_notification_icon_file() -> Option<PathBuf> {
     let icon_path = logger::app_data_dir().join("app-icon.png");
-    let up_to_date = std::fs::metadata(&icon_path)
-        .map(|meta| meta.len() == EMBEDDED_APP_ICON_PNG.len() as u64)
-        .unwrap_or(false);
-    if up_to_date {
-        return Some(icon_path);
+    ensure_notification_icon_at(&icon_path, EMBEDDED_APP_ICON_PNG)
+}
+
+#[cfg(any(windows, test))]
+fn ensure_notification_icon_at(icon_path: &Path, expected_bytes: &[u8]) -> Option<PathBuf> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    if let Ok(existing) = std::fs::read(icon_path) {
+        if existing == expected_bytes {
+            return Some(icon_path.to_path_buf());
+        }
     }
 
     if let Some(parent) = icon_path.parent() {
         std::fs::create_dir_all(parent).ok()?;
     }
-    std::fs::write(&icon_path, EMBEDDED_APP_ICON_PNG).ok()?;
-    Some(icon_path)
+
+    let seq = ICON_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = icon_path.with_extension(format!("png.tmp.{}.{}", std::process::id(), seq));
+    let write_res: std::io::Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        file.write_all(expected_bytes)?;
+        file.flush()?;
+        file.sync_all()
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+
+    if std::fs::rename(&tmp_path, icon_path).is_err() {
+        let _ = std::fs::remove_file(icon_path);
+        if std::fs::rename(&tmp_path, icon_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+    }
+
+    Some(icon_path.to_path_buf())
 }
 
 #[cfg(windows)]
@@ -65,13 +108,22 @@ fn register_aumid_in_hkcu() -> Result<(), String> {
     Ok(())
 }
 
-/// Асинхронно отправляет нативное уведомление Windows без блокировки вызывающего потока.
+fn send_winrt_notification_direct(title: &str, body: &str) {
+    ensure_registered();
+    if let Err(err) = show_winrt_toast_on_fresh_thread(title, body) {
+        logger::log_line(&format!(
+            "Не удалось показать уведомление Windows (fallback в лог): [{title}] {body} ({err})"
+        ));
+    }
+}
+
+/// Асинхронно отправляет нативное уведомление Windows в одном фоновом потоке без двойного спавна.
 pub fn notify_async(title: impl Into<String>, body: impl Into<String>) {
     let title = title.into();
     let body = body.into();
     if let Err(err) = std::thread::Builder::new()
         .name("obnovshik-toast".to_string())
-        .spawn(move || notify_sync(&title, &body))
+        .spawn(move || send_winrt_notification_direct(&title, &body))
     {
         logger::log_line(&format!(
             "Не удалось запустить поток системного уведомления: {err}"
@@ -82,19 +134,11 @@ pub fn notify_async(title: impl Into<String>, body: impl Into<String>) {
 /// Синхронно отправляет нативное WinRT-уведомление Windows в отдельном потоке с чистой COM-инициализацией
 /// (используется перед автовыходом, чтобы Toast успел уйти в Центр уведомлений); ошибки пишутся в лог.
 pub fn notify_sync(title: &str, body: &str) {
-    ensure_registered();
-
     let title_owned = title.to_string();
     let body_owned = body.to_string();
     let handle = std::thread::Builder::new()
         .name("obnovshik-winrt-toast".to_string())
-        .spawn(move || {
-            if let Err(err) = show_winrt_toast_on_fresh_thread(&title_owned, &body_owned) {
-                logger::log_line(&format!(
-                    "Не удалось показать уведомление Windows (fallback в лог): [{title_owned}] {body_owned} ({err})"
-                ));
-            }
-        });
+        .spawn(move || send_winrt_notification_direct(&title_owned, &body_owned));
 
     match handle {
         Ok(join) => {
@@ -189,5 +233,23 @@ mod tests {
         assert!(xml.contains("&lt;v1.4&gt;"));
         assert!(xml.contains("7-Zip &amp; &quot;Git&quot;"));
         assert!(!xml.contains('\0'));
+    }
+
+    #[test]
+    fn rewrites_notification_icon_when_same_length_bytes_differ() {
+        let base = std::env::temp_dir().join(format!(
+            "obnovshik-notify-icon-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+        let icon_path = base.join("app-icon.png");
+
+        std::fs::write(&icon_path, b"ABCD").expect("write stale icon");
+        let written = ensure_notification_icon_at(&icon_path, b"WXYZ").expect("rewrite icon");
+        assert_eq!(written, icon_path);
+        assert_eq!(std::fs::read(&icon_path).expect("read icon"), b"WXYZ");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

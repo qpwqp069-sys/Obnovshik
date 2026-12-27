@@ -106,10 +106,19 @@ function renderVersionDetails(app: AppStatusDto): string {
       return app.latest_version
         ? `Не найдено в реестре · Последняя версия: ${app.latest_version}`
         : "Не найдено в реестре Windows";
-    case "unchecked":
+    case "unchecked": {
+      const hasUnknownWithLatest =
+        app.installed_version?.trim().toLowerCase() === "неизвестно" &&
+        Boolean(app.latest_version);
+      if (hasUnknownWithLatest) {
+        return isDownloadMode
+          ? `В Загрузках: версия не определена · Последняя версия: ${app.latest_version}${rebootSuffix}`
+          : `Установлена: версия не определена · Последняя версия: ${app.latest_version}${rebootSuffix}`;
+      }
       return isDownloadMode
         ? `Скачано в Загрузки: ${app.installed_version ?? "неизвестно"}${rebootSuffix}`
         : `Установлена: ${app.installed_version ?? "неизвестно"}${rebootSuffix}`;
+    }
     case "up_to_date":
       return isDownloadMode
         ? `Скачано в Загрузки: ${app.installed_version ?? "неизвестно"} · Последняя версия${rebootSuffix}`
@@ -119,7 +128,7 @@ function renderVersionDetails(app: AppStatusDto): string {
         ? `В Загрузках: ${app.installed_version ?? "?"} → Новая: ${app.latest_version ?? "?"}${rebootSuffix}`
         : `Установлена: ${app.installed_version ?? "?"} → Новая: ${app.latest_version ?? "?"}${rebootSuffix}`;
     case "error":
-      if (app.installed_version) {
+      if (app.is_installed && app.installed_version) {
         const prefix = isDownloadMode ? "В Загрузках" : "Установлена";
         return `${prefix}: ${app.installed_version} · Ошибка проверки обновлений${rebootSuffix}`;
       }
@@ -145,6 +154,8 @@ function resolveFallbackReleaseUrl(app: AppStatusDto): string {
   const cleanHome = app.homepage_url.trim().replace(/\/+$/, "");
   if (
     cleanHome.startsWith("https://github.com/") &&
+    !/\/releases$/i.test(cleanHome) &&
+    !/\/releases\/tag\//i.test(cleanHome) &&
     app.latest_tag &&
     app.latest_tag.trim()
   ) {
@@ -204,11 +215,11 @@ export function AppCard({
     isUninstalling;
 
   useEffect(() => {
-    if (isWorking || app.status === "not_installed") {
+    if (isWorking || !app.is_installed) {
       clearConfirmTimer();
       setConfirmDeleteArmed(false);
     }
-  }, [isWorking, app.status]);
+  }, [isWorking, app.is_installed]);
 
   const showNotesToggle = app.status === "update_available";
   const effectiveNotesOpen = showNotesToggle && isNotesOpen;
@@ -253,13 +264,20 @@ export function AppCard({
     };
   }, [effectiveNotesOpen]);
 
-  const canInstall = !isWorking && app.status === "not_installed";
-  const canUpdate = !isWorking && app.status === "update_available";
+  const hasUnknownVersionWithLatest =
+    app.is_installed &&
+    app.status === "unchecked" &&
+    app.installed_version?.trim().toLowerCase() === "неизвестно" &&
+    Boolean(app.latest_version);
+  const canInstall = !isWorking && !app.is_installed;
+  const canUpdate =
+    !isWorking &&
+    (app.status === "update_available" || hasUnknownVersionWithLatest);
   const canOpenFolder =
     !isWorking && isDownloadMode && Boolean(app.download_file_path);
 
   const showUninstall =
-    isUninstalling || (app.status !== "not_installed" && app.can_uninstall);
+    isUninstalling || (app.is_installed && app.can_uninstall);
   const uninstallDisabled = isWorking || isQueueBusy;
 
   const primaryActionText = canUpdate
@@ -314,7 +332,7 @@ export function AppCard({
   const fallbackActionLabel = fallbackVersion
     ? isDownloadMode
       ? `Скачать ${fallbackVersion}`
-      : app.status === "not_installed"
+      : !app.is_installed
         ? `Установить ${fallbackVersion}`
         : `Обновить до ${fallbackVersion}`
     : "";
@@ -322,7 +340,7 @@ export function AppCard({
   return (
     <li className="win-card flex flex-col gap-3 rounded-lg border border-[#383838] bg-[#252525] px-4 py-3.5 transition-colors hover:bg-[#2a2a2a]">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div className="min-w-0 space-y-1">
+        <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <h2 className="text-[15px] font-medium text-[#f3f3f3]">
               {app.name}
@@ -409,12 +427,12 @@ export function AppCard({
           </div>
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2 sm:flex-col sm:items-end">
+        <div className="flex max-w-full flex-wrap items-center gap-2 sm:max-w-[48%] sm:flex-col sm:items-end">
           <span
-            className={`win-badge inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium tabular-nums ${badgeClass}`}
+            className={`win-badge inline-flex max-w-full items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium break-words tabular-nums ${badgeClass}`}
           >
             <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{label}</span>
+            <span className="min-w-0 break-words">{label}</span>
           </span>
 
           {(canInstall || canUpdate || canOpenFolder) && (
@@ -582,9 +600,14 @@ export function AppCard({
                             role="status"
                             className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#614a22] bg-[#2e2416] px-2.5 py-1.5 text-[11px] text-[#f0d399]"
                           >
-                            <span title={translationState.errorMessage}>
-                              Не удалось перевести автоматически
-                            </span>
+                            <div className="min-w-0 space-y-0.5">
+                              <p>Не удалось перевести автоматически</p>
+                              {translationState.errorMessage && (
+                                <p className="text-[10px] leading-snug break-words text-[#d9bc82]">
+                                  {translationState.errorMessage}
+                                </p>
+                              )}
+                            </div>
                             <div className="flex flex-wrap items-center gap-1.5">
                               <button
                                 type="button"
@@ -736,7 +759,7 @@ export function AppCard({
                     : "cursor-pointer bg-[#60cdff] text-[#001f2b] hover:bg-[#77d4ff] active:bg-[#4cbbe8]"
                 }`}
               >
-                {isDownloadMode || app.status === "not_installed" ? (
+                {isDownloadMode || !app.is_installed ? (
                   <Download className="h-3 w-3 shrink-0" aria-hidden="true" />
                 ) : (
                   <ArrowDownToLine className="h-3 w-3 shrink-0" aria-hidden="true" />

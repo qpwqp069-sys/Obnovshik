@@ -1,6 +1,7 @@
 use crate::config::{find_app_config, load_apps_config, AppConfig, InstallMode, SourceConfig};
 use crate::downloads_state::{
     open_app_download_in_folder, remove_downloaded_app, scan_downloaded_apps, DownloadedAppRecord,
+    OpenFolderError,
 };
 use crate::github::{
     emit_progress, resolve_github_fallback_release, DownloadCancelRegistry, FallbackDecision,
@@ -8,7 +9,9 @@ use crate::github::{
 };
 use crate::installer::{download_and_install_sequential, InstallLock, InstallPipelineError};
 use crate::logger::{self, ExportedLogFile};
-use crate::process::{find_running_processes, terminate_processes};
+use crate::process::{
+    find_running_processes_scoped, terminate_processes_scoped, ProcessMatchScope,
+};
 use crate::registry::{scan_installed_apps_cancellable, InstalledAppInfo};
 use crate::self_update::{
     check_self_update_status, download_and_launch_self_update, SelfUpdateCache, SelfUpdateCheckDto,
@@ -17,23 +20,60 @@ use crate::self_update::{
 use crate::settings::{AppSettings, SettingsState};
 use crate::sources::{check_latest_version, fetch_release_notes, ReleaseNotesResult};
 use crate::translate::{translate_release_notes_cached, TranslationCache};
-use crate::tray::{update_tray_activity_tooltip, ActiveOpGuard, TrayRuntimeState};
-use crate::uninstaller::run_registry_uninstall;
+use crate::tray::{update_tray_activity_tooltip, ActiveOpGuard, TaskOutcomeKind, TrayRuntimeState};
+use crate::uninstaller::{run_registry_uninstall, UninstallRunOutcome};
 use crate::version::normalize_version;
 use reqwest::Client;
 use serde::Serialize;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinSet;
-use url::Url;
+use url::{Host, Url};
 
 const REGISTRY_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
-const UNINSTALL_VERIFY_ATTEMPTS: usize = 60;
+const UNINSTALL_VERIFY_DEADLINE: Duration = Duration::from_secs(18);
 const UNINSTALL_VERIFY_INTERVAL: Duration = Duration::from_millis(250);
+const CHECK_UPDATES_CONCURRENCY: usize = 8;
+const RELEASE_NOTES_CACHE_MAX_ENTRIES: usize = 64;
+const RELEASE_NOTES_LATEST_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_VERSION_KEY_LEN: usize = 128;
+
+/// Хранит `app_id` программ, для которых установка или удаление вернуло `reboot_required: true`,
+/// чтобы `get_apps_status` и `check_updates` не сбрасывали этот флаг до перезапуска приложения.
+#[derive(Default)]
+pub struct PendingRebootApps {
+    apps: StdMutex<HashSet<String>>,
+}
+
+impl PendingRebootApps {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mark(&self, app_id: &str) {
+        let mut guard = self.apps.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(app_id.to_string());
+    }
+
+    pub fn contains(&self, app_id: &str) -> bool {
+        self.apps
+            .lock()
+            .map(|guard| guard.contains(app_id))
+            .unwrap_or_else(|e| e.into_inner().contains(app_id))
+    }
+
+    pub fn snapshot(&self) -> HashSet<String> {
+        self.apps
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+}
 
 /// Клиенты HTTP для HEAD-запросов без редиректов, управляемого скачивания/чтения фидов и перевода.
 pub struct HttpClients {
@@ -42,10 +82,23 @@ pub struct HttpClients {
     pub translate: Client,
 }
 
-/// Кэш описаний релизов (Release Notes) в памяти на время текущей сессии приложения.
+#[derive(Clone)]
+struct CachedReleaseNotes {
+    notes: ReleaseNotesResult,
+    inserted_at: Instant,
+    is_latest: bool,
+}
+
+impl CachedReleaseNotes {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.is_latest && now.saturating_duration_since(self.inserted_at) > RELEASE_NOTES_LATEST_TTL
+    }
+}
+
+/// Ограниченный по размеру кэш описаний релизов (Release Notes) с коротким TTL для ключей `::latest`.
 #[derive(Default)]
 pub struct ReleaseNotesCache {
-    entries: RwLock<HashMap<String, ReleaseNotesResult>>,
+    entries: RwLock<HashMap<String, CachedReleaseNotes>>,
 }
 
 impl ReleaseNotesCache {
@@ -54,13 +107,54 @@ impl ReleaseNotesCache {
     }
 
     pub async fn get(&self, key: &str) -> Option<ReleaseNotesResult> {
-        let guard = self.entries.read().await;
-        guard.get(key).cloned()
+        let now = Instant::now();
+        let (value, expired) = {
+            let guard = self.entries.read().await;
+            match guard.get(key) {
+                Some(entry) if !entry.is_expired(now) => (Some(entry.notes.clone()), false),
+                Some(_) => (None, true),
+                None => (None, false),
+            }
+        };
+
+        if expired {
+            let mut guard = self.entries.write().await;
+            if guard.get(key).is_some_and(|entry| entry.is_expired(now)) {
+                guard.remove(key);
+            }
+        }
+
+        value
     }
 
     pub async fn insert(&self, key: String, notes: ReleaseNotesResult) {
+        self.insert_at(key, notes, Instant::now()).await;
+    }
+
+    async fn insert_at(&self, key: String, notes: ReleaseNotesResult, inserted_at: Instant) {
+        let now = Instant::now();
+        let is_latest = key.ends_with("::latest");
         let mut guard = self.entries.write().await;
-        guard.insert(key, notes);
+        guard.retain(|_, entry| !entry.is_expired(now));
+
+        if !guard.contains_key(&key) && guard.len() >= RELEASE_NOTES_CACHE_MAX_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+
+        guard.insert(
+            key,
+            CachedReleaseNotes {
+                notes,
+                inserted_at,
+                is_latest,
+            },
+        );
     }
 }
 
@@ -93,7 +187,6 @@ enum LocalAppPresence {
     Missing,
     InstalledRegistry {
         version: String,
-        hive: &'static str,
         can_uninstall: bool,
     },
     DownloadedFile {
@@ -121,29 +214,48 @@ pub struct AppStatusDto {
     pub install_mode: InstallMode,
     pub is_interactive_installer: bool,
     pub can_uninstall: bool,
+    pub is_installed: bool,
     pub installed_version: Option<String>,
     pub latest_version: Option<String>,
     pub latest_tag: Option<String>,
-    pub registry_source: Option<String>,
     pub download_file_path: Option<String>,
     pub status: UpdateStatus,
     pub error_message: Option<String>,
     pub reboot_required: bool,
 }
 
+async fn load_apps_config_async() -> Result<Vec<AppConfig>, String> {
+    tokio::task::spawn_blocking(load_apps_config)
+        .await
+        .map_err(|err| format!("Сбой загрузки конфигурации программ: {err}"))?
+}
+
+async fn find_app_config_async(app_id: String) -> Result<AppConfig, String> {
+    tokio::task::spawn_blocking(move || find_app_config(&app_id))
+        .await
+        .map_err(|err| format!("Сбой загрузки конфигурации программы: {err}"))?
+}
+
 /// Быстрое чтение конфигурации, локального реестра и `downloads_state.json` без сетевых запросов.
 #[tauri::command]
-pub async fn get_apps_status() -> Result<Vec<AppStatusDto>, String> {
+pub async fn get_apps_status(
+    pending_reboot: tauri::State<'_, PendingRebootApps>,
+) -> Result<Vec<AppStatusDto>, String> {
+    let pending_set = pending_reboot.snapshot();
     let handle = tokio::spawn(async move {
         let started = Instant::now();
         logger::log_line("Команда get_apps_status: старт");
 
-        let apps = load_apps_config()?;
+        let apps = load_apps_config_async().await?;
         let snapshot = collect_local_snapshot(&apps).await?;
 
         let result: Vec<AppStatusDto> = apps
             .iter()
-            .map(|app| build_local_dto(app, resolve_presence(app, &snapshot)))
+            .map(|app| {
+                let mut dto = build_local_dto(app, resolve_presence(app, &snapshot));
+                dto.reboot_required = pending_set.contains(&dto.id);
+                dto
+            })
             .collect();
 
         logger::log_line(&format!(
@@ -170,28 +282,45 @@ pub async fn get_apps_status() -> Result<Vec<AppStatusDto>, String> {
     })?
 }
 
-/// Сканирует локальное состояние и параллельно проверяет последние версии на GitHub и сайтах.
+/// Сканирует локальное состояние и параллельно (не более 8 запросов одновременно) проверяет
+/// последние версии на GitHub и сайтах. Сбой отдельной задачи помечает только её карточку как `Error`.
 #[tauri::command]
 pub async fn check_updates(
     clients: tauri::State<'_, HttpClients>,
+    pending_reboot: tauri::State<'_, PendingRebootApps>,
 ) -> Result<Vec<AppStatusDto>, String> {
     let head_client = clients.head.clone();
     let download_client = clients.download.clone();
+    let pending_set = pending_reboot.snapshot();
 
     let handle = tokio::spawn(async move {
-        let apps = load_apps_config()?;
+        let apps = load_apps_config_async().await?;
         let snapshot = collect_local_snapshot(&apps).await?;
 
+        let semaphore = Arc::new(Semaphore::new(CHECK_UPDATES_CONCURRENCY));
         let mut join_set = JoinSet::new();
+        let mut task_indices: HashMap<tokio::task::Id, usize> = HashMap::with_capacity(apps.len());
+
         for (idx, app) in apps.iter().cloned().enumerate() {
             let head = head_client.clone();
             let download = download_client.clone();
-            join_set.spawn(async move {
+            let sem = Arc::clone(&semaphore);
+            let abort_handle = join_set.spawn(async move {
+                let _permit = match sem.acquire_owned().await {
+                    Ok(permit) => permit,
+                    Err(err) => {
+                        return (
+                            idx,
+                            Err(format!("Очередь проверки обновлений закрыта: {err}")),
+                        );
+                    }
+                };
                 let version_result = check_latest_version(&head, &download, &app)
                     .await
                     .map(|res| (res.raw_tag, res.clean_version));
                 (idx, version_result)
             });
+            task_indices.insert(abort_handle.id(), idx);
         }
 
         let mut version_results: Vec<Option<Result<(String, String), String>>> =
@@ -204,7 +333,23 @@ pub async fn check_updates(
                     }
                 }
                 Err(err) => {
-                    return Err(format!("Сбой фоновой задачи проверки обновлений: {err}"));
+                    let task_id = err.id();
+                    if let Some(idx) = task_indices.remove(&task_id) {
+                        let app_name = apps.get(idx).map(|a| a.name.as_str()).unwrap_or("<неизвестно>");
+                        let msg = if err.is_panic() {
+                            format!("Внутренний сбой проверки обновлений для «{app_name}»")
+                        } else {
+                            format!("Проверка обновлений для «{app_name}» была прервана")
+                        };
+                        logger::log_line(&format!("{msg}: {err}"));
+                        if let Some(slot) = version_results.get_mut(idx) {
+                            *slot = Some(Err(msg));
+                        }
+                    } else {
+                        logger::log_line(&format!(
+                            "Сбой фоновой задачи проверки обновлений (id={task_id}): {err}"
+                        ));
+                    }
                 }
             }
         }
@@ -217,7 +362,9 @@ pub async fn check_updates(
                 .and_then(Option::take)
                 .unwrap_or_else(|| Err("Результат проверки не получен".to_string()));
 
-            dtos.push(build_checked_dto(app, presence, version_result));
+            let mut dto = build_checked_dto(app, presence, version_result);
+            dto.reboot_required = pending_set.contains(&dto.id);
+            dtos.push(dto);
         }
 
         Ok(dtos)
@@ -237,16 +384,43 @@ pub async fn check_updates(
     })?
 }
 
+async fn build_process_match_scope(app: &AppConfig) -> ProcessMatchScope {
+    let process_names = app.non_scoped_process_names();
+    let scoped_process_names = app.scoped_process_names_clean();
+    let install_dir = if !scoped_process_names.is_empty()
+        && app.effective_install_mode() != InstallMode::Download
+    {
+        match scan_registry_async(vec![app.clone()]).await {
+            Ok(map) => map.get(&app.id).and_then(|info| info.install_location.clone()),
+            Err(err) => {
+                logger::log_line(&format!(
+                    "Не удалось определить каталог установки для проверки процессов «{}»: {err}",
+                    app.name
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    ProcessMatchScope {
+        process_names,
+        scoped_process_names,
+        install_dir,
+    }
+}
+
 /// Возвращает список запущенных процессов указанной программы (пустой, если ничего не запущено).
 #[tauri::command]
 pub async fn check_process_running(app_id: String) -> Result<Vec<String>, String> {
-    let app = find_app_config(&app_id)?;
-    let process_names = app.all_process_names();
-    if process_names.is_empty() {
+    let app = find_app_config_async(app_id).await?;
+    let scope = build_process_match_scope(&app).await;
+    if scope.process_names.is_empty() && scope.scoped_process_names.is_empty() {
         return Ok(Vec::new());
     }
 
-    tokio::task::spawn_blocking(move || find_running_processes(&process_names))
+    tokio::task::spawn_blocking(move || find_running_processes_scoped(&scope))
         .await
         .map_err(|err| format!("Сбой проверки запущенных процессов: {err}"))?
 }
@@ -254,8 +428,17 @@ pub async fn check_process_running(app_id: String) -> Result<Vec<String>, String
 /// Принудительно завершает все отслеживаемые процессы указанной программы перед установкой или удалением.
 #[tauri::command]
 pub async fn close_process(app_id: String) -> Result<(), String> {
-    let app = find_app_config(&app_id)?;
-    terminate_processes(&app.all_process_names()).await
+    let app = find_app_config_async(app_id).await?;
+    let scope = build_process_match_scope(&app).await;
+    terminate_processes_scoped(&scope).await
+}
+
+/// Причина отмены операции установки/обновления.
+#[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallCancelReason {
+    DownloadCancelled,
+    InstallCancelled,
 }
 
 /// Структурированная ошибка установки/обновления с необязательным fallback на предыдущий стабильный релиз.
@@ -265,12 +448,30 @@ pub struct InstallFailureDto {
     pub fallback_tag: Option<String>,
     pub fallback_version: Option<String>,
     pub cancelled: bool,
+    pub cancel_reason: Option<InstallCancelReason>,
+}
+
+/// Код ошибки открытия скачанного файла в Проводнике Windows.
+#[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenFolderErrorCode {
+    FileMissing,
+    InvalidPath,
+    LaunchFailed,
+}
+
+/// Структурированная ошибка открытия папки Проводника.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct OpenFolderFailureDto {
+    pub code: OpenFolderErrorCode,
+    pub message: String,
 }
 
 /// Последовательно скачивает, устанавливает/сохраняет программу и пересканирует её локальный статус.
 /// При отсутствии файла установщика в `latest` GitHub-релизе (если не задан явный `target_tag`)
 /// проверяет предыдущий стабильный релиз и при `fallback > installed` предлагает его в `Err`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn install_or_update_app(
     app_id: String,
     known_tag: Option<String>,
@@ -278,15 +479,19 @@ pub async fn install_or_update_app(
     clients: tauri::State<'_, HttpClients>,
     install_lock: tauri::State<'_, InstallLock>,
     cancel_registry: tauri::State<'_, DownloadCancelRegistry>,
+    pending_reboot: tauri::State<'_, PendingRebootApps>,
     tray_state: tauri::State<'_, TrayRuntimeState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AppStatusDto, InstallFailureDto> {
-    let app = find_app_config(&app_id).map_err(|msg| InstallFailureDto {
-        message: msg,
-        fallback_tag: None,
-        fallback_version: None,
-        cancelled: false,
-    })?;
+    let app = find_app_config_async(app_id)
+        .await
+        .map_err(|msg| InstallFailureDto {
+            message: msg,
+            fallback_tag: None,
+            fallback_version: None,
+            cancelled: false,
+            cancel_reason: None,
+        })?;
 
     let _op_guard = ActiveOpGuard::start(&app_handle, tray_state.inner());
 
@@ -309,34 +514,58 @@ pub async fn install_or_update_app(
         Ok(outcome) => outcome,
         Err(InstallPipelineError::Cancelled) => {
             logger::log_line(&format!("Скачивание «{}» отменено пользователем", app.name));
-            tray_state.record_task_outcome(&app.name, false, true, None);
+            tray_state.record_task_outcome(
+                &app.name,
+                TaskOutcomeKind::InstallOrUpdate,
+                false,
+                true,
+                None,
+            );
             emit_cancelled_install(&app_handle, &app.id, "Скачивание отменено");
             return Err(InstallFailureDto {
                 message: "Скачивание отменено".to_string(),
                 fallback_tag: None,
                 fallback_version: None,
                 cancelled: true,
+                cancel_reason: Some(InstallCancelReason::DownloadCancelled),
             });
         }
         Err(InstallPipelineError::CancelledByUser) => {
-            logger::log_line(&format!("Установка «{}» отменена пользователем (код 1223)", app.name));
-            tray_state.record_task_outcome(&app.name, false, true, None);
+            logger::log_line(&format!(
+                "Установка «{}» отменена пользователем (код 1223)",
+                app.name
+            ));
+            tray_state.record_task_outcome(
+                &app.name,
+                TaskOutcomeKind::InstallOrUpdate,
+                false,
+                true,
+                None,
+            );
             emit_cancelled_install(&app_handle, &app.id, "Установка отменена");
             return Err(InstallFailureDto {
                 message: "Установка отменена".to_string(),
                 fallback_tag: None,
                 fallback_version: None,
                 cancelled: true,
+                cancel_reason: Some(InstallCancelReason::InstallCancelled),
             });
         }
         Err(InstallPipelineError::Final(msg)) => {
-            tray_state.record_task_outcome(&app.name, false, false, None);
+            tray_state.record_task_outcome(
+                &app.name,
+                TaskOutcomeKind::InstallOrUpdate,
+                false,
+                false,
+                None,
+            );
             emit_failed_install(&app_handle, &app.id, msg.clone(), None, None);
             return Err(InstallFailureDto {
                 message: msg,
                 fallback_tag: None,
                 fallback_version: None,
                 cancelled: false,
+                cancel_reason: None,
             });
         }
         Err(InstallPipelineError::GithubAssetMissing {
@@ -349,6 +578,7 @@ pub async fn install_or_update_app(
                     fallback_tag: None,
                     fallback_version: None,
                     cancelled: false,
+                    cancel_reason: None,
                 }
             } else {
                 build_github_fallback_failure(
@@ -356,10 +586,17 @@ pub async fn install_or_update_app(
                     &clients.download,
                     &failed_tag,
                     &message,
+                    None,
                 )
                 .await
             };
-            tray_state.record_task_outcome(&app.name, false, false, None);
+            tray_state.record_task_outcome(
+                &app.name,
+                TaskOutcomeKind::InstallOrUpdate,
+                false,
+                false,
+                None,
+            );
             emit_failed_install(
                 &app_handle,
                 &app.id,
@@ -371,39 +608,77 @@ pub async fn install_or_update_app(
         }
     };
 
-    let snapshot = collect_local_snapshot(std::slice::from_ref(&app))
-        .await
-        .map_err(|msg| InstallFailureDto {
-            message: msg,
-            fallback_tag: None,
-            fallback_version: None,
-            cancelled: false,
-        })?;
-    let presence = resolve_presence(&app, &snapshot);
-    let mut dto = build_checked_dto(
-        &app,
-        presence,
-        Ok((install_ok.tag.clone(), install_ok.tag)),
+    if install_ok.reboot_required {
+        pending_reboot.mark(&app.id);
+    }
+
+    // `download_and_install_sequential` уже отправил `InstallStage::Completed`, поэтому сбой
+    // повторного сканирования реестра логируем и возвращаем аккуратный `Ok(dto)` без противоречивого `Err`.
+    let mut dto = match collect_local_snapshot(std::slice::from_ref(&app)).await {
+        Ok(snapshot) => {
+            let presence = resolve_presence(&app, &snapshot);
+            build_checked_dto(
+                &app,
+                presence,
+                Ok((install_ok.tag.clone(), install_ok.tag.clone())),
+            )
+        }
+        Err(scan_err) => {
+            logger::log_line(&format!(
+                "Предупреждение: установка «{}» завершилась, но пересканировать локальный статус не удалось: {scan_err}",
+                app.name
+            ));
+            let mut fallback = build_local_dto(&app, LocalAppPresence::Missing);
+            fallback.is_installed = true;
+            fallback.status = UpdateStatus::Unchecked;
+            fallback.latest_tag = Some(install_ok.tag.clone());
+            fallback.latest_version = normalize_version(&install_ok.tag).ok().map(|v| v.clean);
+            fallback.error_message = Some(format!(
+                "Установка завершена, но не удалось обновить локальный статус: {scan_err}"
+            ));
+            fallback
+        }
+    };
+
+    dto.reboot_required = pending_reboot.contains(&app.id);
+
+    let label = format_install_success_label(
+        &app.name,
+        dto.installed_version.as_deref(),
+        dto.latest_version.as_deref(),
+        dto.reboot_required,
     );
-    dto.reboot_required = install_ok.reboot_required;
-    let version_suffix = dto
-        .installed_version
-        .as_deref()
-        .or(dto.latest_version.as_deref())
-        .map(|v| format!(" {v}"))
-        .unwrap_or_default();
-    let reboot_suffix = if dto.reboot_required {
+    tray_state.record_task_outcome(
+        &app.name,
+        TaskOutcomeKind::InstallOrUpdate,
+        true,
+        false,
+        Some(label),
+    );
+    Ok(dto)
+}
+
+fn format_install_success_label(
+    app_name: &str,
+    installed_version: Option<&str>,
+    latest_version: Option<&str>,
+    reboot_required: bool,
+) -> String {
+    let version = installed_version
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("неизвестно"))
+        .or_else(|| {
+            latest_version
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("неизвестно"))
+        });
+    let version_suffix = version.map(|v| format!(" {v}")).unwrap_or_default();
+    let reboot_suffix = if reboot_required {
         " (требуется перезагрузка)"
     } else {
         ""
     };
-    tray_state.record_task_outcome(
-        &app.name,
-        true,
-        false,
-        Some(format!("{}{version_suffix}{reboot_suffix}", app.name)),
-    );
-    Ok(dto)
+    format!("{app_name}{version_suffix}{reboot_suffix}")
 }
 
 fn emit_cancelled_install(app_handle: &tauri::AppHandle, app_id: &str, message: &str) {
@@ -449,6 +724,7 @@ async fn build_github_fallback_failure(
     download_client: &Client,
     failed_tag: &str,
     original_message: &str,
+    known_installed_version: Option<&str>,
 ) -> InstallFailureDto {
     let Ok(SourceConfig::Github {
         repo,
@@ -461,10 +737,20 @@ async fn build_github_fallback_failure(
             fallback_tag: None,
             fallback_version: None,
             cancelled: false,
+            cancel_reason: None,
         };
     };
 
-    let installed_version = lookup_installed_version_for_app(app).await;
+    let owned_version = match known_installed_version {
+        Some(ver) => Some(ver.to_string()),
+        None => {
+            logger::log_line(&format!(
+                "Запрос локальной версии «{}» для оценки fallback-релиза",
+                app.name
+            ));
+            lookup_installed_version_for_app(app).await
+        }
+    };
 
     match resolve_github_fallback_release(
         download_client,
@@ -473,7 +759,7 @@ async fn build_github_fallback_failure(
         &installer_exclude,
         failed_tag,
         &app.name,
-        installed_version.as_deref(),
+        owned_version.as_deref(),
     )
     .await
     {
@@ -491,6 +777,7 @@ async fn build_github_fallback_failure(
                 fallback_tag: Some(tag),
                 fallback_version: Some(version),
                 cancelled: false,
+                cancel_reason: None,
             }
         }
         Ok(FallbackDecision::NotNewer(reason)) => {
@@ -503,6 +790,7 @@ async fn build_github_fallback_failure(
                 fallback_tag: None,
                 fallback_version: None,
                 cancelled: false,
+                cancel_reason: None,
             }
         }
         Ok(FallbackDecision::NoneFound) => InstallFailureDto {
@@ -510,6 +798,7 @@ async fn build_github_fallback_failure(
             fallback_tag: None,
             fallback_version: None,
             cancelled: false,
+            cancel_reason: None,
         },
         Err(api_err) => {
             logger::log_line(&format!(
@@ -521,13 +810,23 @@ async fn build_github_fallback_failure(
                 fallback_tag: None,
                 fallback_version: None,
                 cancelled: false,
+                cancel_reason: None,
             }
         }
     }
 }
 
 async fn lookup_installed_version_for_app(app: &AppConfig) -> Option<String> {
-    let snapshot = collect_local_snapshot(std::slice::from_ref(app)).await.ok()?;
+    let snapshot = match collect_local_snapshot(std::slice::from_ref(app)).await {
+        Ok(snap) => snap,
+        Err(err) => {
+            logger::log_line(&format!(
+                "Не удалось определить локальную версию «{}» для fallback-проверки: {err}",
+                app.name
+            ));
+            return None;
+        }
+    };
     match resolve_presence(app, &snapshot) {
         LocalAppPresence::Missing => None,
         LocalAppPresence::InstalledRegistry { version, .. }
@@ -542,10 +841,11 @@ pub async fn uninstall_app(
     app_id: String,
     known_tag: Option<String>,
     install_lock: tauri::State<'_, InstallLock>,
+    pending_reboot: tauri::State<'_, PendingRebootApps>,
     tray_state: tauri::State<'_, TrayRuntimeState>,
     app_handle: tauri::AppHandle,
 ) -> Result<AppStatusDto, String> {
-    let app = find_app_config(&app_id)?;
+    let app = find_app_config_async(app_id).await?;
     let _op_guard = ActiveOpGuard::start(&app_handle, tray_state.inner());
     let _queue_guard = install_lock.0.lock().await;
 
@@ -554,14 +854,53 @@ pub async fn uninstall_app(
         Some(format!("удаление {}…", app.name)),
     );
 
-    let result = execute_uninstall(&app, &app_handle).await;
-    match &result {
-        Ok(()) => {
+    match execute_uninstall(&app, &app_handle).await {
+        Ok(uninstall_reboot_required) => {
+            if uninstall_reboot_required {
+                pending_reboot.mark(&app.id);
+            }
+
+            let mut dto = match collect_local_snapshot(std::slice::from_ref(&app)).await {
+                Ok(snapshot) => {
+                    let presence = resolve_presence(&app, &snapshot);
+                    let valid_tag = known_tag
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty() && normalize_version(t).is_ok());
+                    if let Some(tag) = valid_tag {
+                        build_checked_dto(&app, presence, Ok((tag.clone(), tag)))
+                    } else {
+                        build_local_dto(&app, presence)
+                    }
+                }
+                Err(scan_err) => {
+                    logger::log_line(&format!(
+                        "Предупреждение: удаление «{}» завершено, но пересканировать локальный статус не удалось: {scan_err}",
+                        app.name
+                    ));
+                    let mut fallback = build_local_dto(&app, LocalAppPresence::Missing);
+                    fallback.error_message = Some(format!(
+                        "Удаление завершено, но не удалось обновить локальный статус: {scan_err}"
+                    ));
+                    fallback
+                }
+            };
+
+            dto.reboot_required = pending_reboot.contains(&app.id);
+            let outcome_label = if dto.reboot_required {
+                format!("{} (требуется перезагрузка)", app.name)
+            } else {
+                app.name.clone()
+            };
+            let completed_msg = dto
+                .reboot_required
+                .then(|| "Требуется перезагрузка компьютера".to_string());
+
             tray_state.record_task_outcome(
                 &app.name,
+                TaskOutcomeKind::Uninstall,
                 true,
                 false,
-                Some(format!("удаление {}", app.name)),
+                Some(outcome_label),
             );
             emit_progress(
                 &app_handle,
@@ -571,21 +910,22 @@ pub async fn uninstall_app(
                     downloaded_bytes: 0,
                     total_bytes: None,
                     percent: Some(100.0),
-                    message: None,
+                    message: completed_msg,
                     fallback_tag: None,
                     fallback_version: None,
                 },
             );
-            let snapshot = collect_local_snapshot(std::slice::from_ref(&app)).await?;
-            let presence = resolve_presence(&app, &snapshot);
-            if let Some(tag) = known_tag.filter(|t| !t.trim().is_empty()) {
-                Ok(build_checked_dto(&app, presence, Ok((tag.clone(), tag))))
-            } else {
-                Ok(build_local_dto(&app, presence))
-            }
+
+            Ok(dto)
         }
         Err(err) => {
-            tray_state.record_task_outcome(&app.name, false, false, None);
+            tray_state.record_task_outcome(
+                &app.name,
+                TaskOutcomeKind::Uninstall,
+                false,
+                false,
+                None,
+            );
             emit_progress(
                 &app_handle,
                 InstallProgressEvent {
@@ -599,12 +939,15 @@ pub async fn uninstall_app(
                     fallback_version: None,
                 },
             );
-            Err(err.clone())
+            Err(err)
         }
     }
 }
 
-async fn execute_uninstall(app: &AppConfig, app_handle: &tauri::AppHandle) -> Result<(), String> {
+async fn execute_uninstall(
+    app: &AppConfig,
+    app_handle: &tauri::AppHandle,
+) -> Result<bool, String> {
     if app.effective_install_mode() == InstallMode::Download {
         emit_progress(
             app_handle,
@@ -620,9 +963,10 @@ async fn execute_uninstall(app: &AppConfig, app_handle: &tauri::AppHandle) -> Re
             },
         );
         let id = app.id.clone();
-        return tokio::task::spawn_blocking(move || remove_downloaded_app(&id))
+        tokio::task::spawn_blocking(move || remove_downloaded_app(&id))
             .await
-            .map_err(|err| format!("Сбой задачи удаления файла: {err}"))?;
+            .map_err(|err| format!("Сбой задачи удаления файла: {err}"))??;
+        return Ok(false);
     }
 
     let initial_map = scan_registry_async(vec![app.clone()]).await?;
@@ -633,20 +977,53 @@ async fn execute_uninstall(app: &AppConfig, app_handle: &tauri::AppHandle) -> Re
         ));
     };
 
-    let was_interactive = run_registry_uninstall(app, info, app_handle).await?;
+    let outcome: UninstallRunOutcome = run_registry_uninstall(app, info, app_handle).await?;
 
-    if !was_interactive {
-        for _ in 0..UNINSTALL_VERIFY_ATTEMPTS {
-            let post_map = scan_registry_async(vec![app.clone()]).await?;
-            if !post_map.contains_key(&app.id) {
-                return Ok(());
+    if !outcome.is_interactive || outcome.is_nsis_self_copying {
+        let deadline = Instant::now() + UNINSTALL_VERIFY_DEADLINE;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            tokio::time::sleep(UNINSTALL_VERIFY_INTERVAL).await;
+            let scan_timeout = remaining.min(REGISTRY_SCAN_TIMEOUT);
+            match scan_registry_with_timeout(vec![app.clone()], scan_timeout).await {
+                Ok(post_map) => {
+                    if !post_map.contains_key(&app.id) {
+                        return Ok(outcome.reboot_required);
+                    }
+                }
+                Err(err) => {
+                    let after_scan = deadline.saturating_duration_since(Instant::now());
+                    if after_scan.is_zero() {
+                        break;
+                    }
+                    logger::log_line(&format!(
+                        "Повторная проверка реестра после удаления «{}» завершилась ошибкой: {err}",
+                        app.name
+                    ));
+                }
+            }
+
+            let sleep_for = UNINSTALL_VERIFY_INTERVAL
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if sleep_for.is_zero() {
+                break;
+            }
+            tokio::time::sleep(sleep_for).await;
         }
-        return Err(format!(
-            "Удаление «{}» не завершилось за отведённое время: запись всё ещё присутствует в реестре",
-            app.name
-        ));
+
+        return if outcome.is_nsis_self_copying && outcome.is_interactive {
+            Err(format!(
+                "Удаление «{}» было отменено или не завершилось за отведённое время",
+                app.name
+            ))
+        } else {
+            Err(format!(
+                "Удаление «{}» не завершилось за отведённое время: запись всё ещё присутствует в реестре",
+                app.name
+            ))
+        };
     }
 
     let post_map = scan_registry_async(vec![app.clone()]).await?;
@@ -657,15 +1034,33 @@ async fn execute_uninstall(app: &AppConfig, app_handle: &tauri::AppHandle) -> Re
         ));
     }
 
-    Ok(())
+    Ok(outcome.reboot_required)
 }
 
 /// Открывает папку «Загрузки» в Проводнике Windows с выделенным файлом для программы режима `download`.
 #[tauri::command]
-pub async fn open_in_folder(app_id: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || open_app_download_in_folder(&app_id))
+pub async fn open_in_folder(app_id: String) -> Result<(), OpenFolderFailureDto> {
+    let result = tokio::task::spawn_blocking(move || open_app_download_in_folder(&app_id))
         .await
-        .map_err(|err| format!("Сбой открытия папки Проводника: {err}"))?
+        .map_err(|err| OpenFolderFailureDto {
+            code: OpenFolderErrorCode::LaunchFailed,
+            message: format!("Сбой открытия папки Проводника: {err}"),
+        })?;
+
+    result.map_err(|err| match err {
+        OpenFolderError::FileMissing(message) => OpenFolderFailureDto {
+            code: OpenFolderErrorCode::FileMissing,
+            message,
+        },
+        OpenFolderError::InvalidPath(message) => OpenFolderFailureDto {
+            code: OpenFolderErrorCode::InvalidPath,
+            message,
+        },
+        OpenFolderError::LaunchFailed(message) => OpenFolderFailureDto {
+            code: OpenFolderErrorCode::LaunchFailed,
+            message,
+        },
+    })
 }
 
 /// Читает содержимое диагностического лога (последние ~200 КБ) для просмотра в окне приложения.
@@ -701,7 +1096,7 @@ pub async fn get_release_notes(
         return Ok(cached);
     }
 
-    let app = find_app_config(&app_id)?;
+    let app = find_app_config_async(app_id.clone()).await?;
     let (notes, matches_requested_tag) = fetch_release_notes(
         &clients.head,
         &clients.download,
@@ -750,13 +1145,37 @@ pub async fn translate_release_notes(
     clients: tauri::State<'_, HttpClients>,
     cache: tauri::State<'_, TranslationCache>,
 ) -> Result<String, String> {
-    let translated =
-        translate_release_notes_cached(&clients.translate, cache.inner(), &app_id, &version_key, &text)
-            .await?;
+    let app = find_app_config_async(app_id).await?;
+    let clean_version_key = validate_version_key(&version_key)?;
+    let translated = translate_release_notes_cached(
+        &clients.translate,
+        cache.inner(),
+        &app.id,
+        clean_version_key,
+        &text,
+    )
+    .await?;
     logger::log_line(&format!(
-        "Переведён список изменений для \"{app_id}\" (ключ: {version_key})"
+        "Переведён список изменений для \"{}\" (ключ: {clean_version_key})",
+        app.id
     ));
     Ok(translated)
+}
+
+fn validate_version_key(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Ключ версии для перевода не может быть пустым".to_string());
+    }
+    if trimmed.chars().count() > MAX_VERSION_KEY_LEN {
+        return Err(format!(
+            "Ключ версии слишком длинный (максимум {MAX_VERSION_KEY_LEN} символов)"
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Ключ версии содержит недопустимые управляющие символы".to_string());
+    }
+    Ok(trimmed)
 }
 
 /// Безопасно открывает внешнюю HTTPS-ссылку в системном браузере по умолчанию (без shell-инъекций).
@@ -779,17 +1198,6 @@ pub fn cancel_download(
         logger::log_line(&format!("Запрошена отмена скачивания для \"{app_id}\""));
     }
     cancelled
-}
-
-/// Отменяет все текущие активные загрузки (например, при остановке очереди «Обновить всё»).
-#[tauri::command]
-pub async fn cancel_all_downloads(
-    cancel_registry: tauri::State<'_, DownloadCancelRegistry>,
-) -> Result<(), String> {
-    cancel_registry
-        .cancel_all_and_wait(Duration::from_millis(800))
-        .await;
-    Ok(())
 }
 
 /// Отмечает начало пакетной очереди задач на фронтенде, чтобы фон в трее не считался завершённым между элементами очереди.
@@ -821,7 +1229,7 @@ pub async fn save_app_settings(
     settings: AppSettings,
     settings_state: tauri::State<'_, SettingsState>,
 ) -> Result<AppSettings, String> {
-    settings_state.save_and_update(settings)
+    settings_state.save_and_update(settings).await
 }
 
 /// Проверяет наличие новой версии самого «Обновщика» на GitHub Releases (`qpwqp069-sys/Obnovshik`).
@@ -863,6 +1271,47 @@ pub fn cancel_self_update(cancel_registry: tauri::State<'_, DownloadCancelRegist
     cancelled
 }
 
+fn check_disallowed_ipv4(ip: Ipv4Addr) -> Result<(), String> {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    if ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_cgnat
+    {
+        return Err("Запрещены ссылки на локальные или служебные IP-адреса".to_string());
+    }
+    Ok(())
+}
+
+fn check_disallowed_ipv6(ip: Ipv6Addr) -> Result<(), String> {
+    let segments = ip.segments();
+    let is_ula = (segments[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_ula
+        || is_link_local
+    {
+        return Err("Запрещены ссылки на локальные или служебные IPv6-адреса".to_string());
+    }
+    if segments[0..6] == [0, 0, 0, 0, 0, 0xffff] {
+        let mapped = Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        );
+        check_disallowed_ipv4(mapped)?;
+    }
+    Ok(())
+}
+
 pub fn validate_external_https_url(raw_url: &str) -> Result<String, String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty()
@@ -879,11 +1328,28 @@ pub fn validate_external_https_url(raw_url: &str) -> Result<String, String> {
     if parsed.scheme() != "https" {
         return Err("Разрешены только безопасные ссылки HTTPS".to_string());
     }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err("В ссылке отсутствует имя хоста".to_string());
-    }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Запрещены ссылки с учётными данными".to_string());
+    }
+    if parsed.port().is_some_and(|port| port != 443) {
+        return Err("Запрещены ссылки с нестандартным портом".to_string());
+    }
+
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err("Запрещены ссылки на локальные домены".to_string());
+            }
+        }
+        Some(Host::Ipv4(ip)) => check_disallowed_ipv4(ip)?,
+        Some(Host::Ipv6(ip)) => check_disallowed_ipv6(ip)?,
+        None => return Err("В ссылке отсутствует имя хоста".to_string()),
     }
 
     Ok(parsed.to_string())
@@ -961,6 +1427,13 @@ async fn collect_local_snapshot(apps: &[AppConfig]) -> Result<LocalScanSnapshot,
 async fn scan_registry_async(
     apps: Vec<AppConfig>,
 ) -> Result<HashMap<String, InstalledAppInfo>, String> {
+    scan_registry_with_timeout(apps, REGISTRY_SCAN_TIMEOUT).await
+}
+
+async fn scan_registry_with_timeout(
+    apps: Vec<AppConfig>,
+    timeout: Duration,
+) -> Result<HashMap<String, InstalledAppInfo>, String> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel_flag);
     let started = Instant::now();
@@ -969,7 +1442,7 @@ async fn scan_registry_async(
         scan_installed_apps_cancellable(&apps, &worker_cancel)
     });
 
-    match tokio::time::timeout(REGISTRY_SCAN_TIMEOUT, handle).await {
+    match tokio::time::timeout(timeout, handle).await {
         Ok(joined) => {
             let result = joined.map_err(|err| {
                 let msg = format!("Сбой задачи сканирования реестра Windows: {err}");
@@ -985,7 +1458,8 @@ async fn scan_registry_async(
         Err(_) => {
             cancel_flag.store(true, AtomicOrdering::Relaxed);
             let msg = format!(
-                "Превышено время ожидания сканирования реестра Windows (10 сек). Подробности в логе: {}",
+                "Превышено время ожидания сканирования реестра Windows ({} сек). Подробности в логе: {}",
+                timeout.as_secs().max(1),
                 logger::log_path_display()
             );
             logger::log_line(&msg);
@@ -1008,7 +1482,6 @@ fn resolve_presence(app: &AppConfig, snapshot: &LocalScanSnapshot) -> LocalAppPr
     match snapshot.registry_map.get(&app.id) {
         Some(info) => LocalAppPresence::InstalledRegistry {
             version: info.display_version.clone(),
-            hive: info.source_hive,
             can_uninstall: info.can_uninstall(),
         },
         None => LocalAppPresence::Missing,
@@ -1020,12 +1493,11 @@ fn build_local_dto(app: &AppConfig, presence: LocalAppPresence) -> AppStatusDto 
     let source_label = app.source_label();
     let homepage_url = app.resolve_homepage_url();
 
-    let (installed_version, registry_source, download_file_path, can_uninstall, status) =
+    let (is_installed, installed_version, download_file_path, can_uninstall, status) =
         match presence {
-            LocalAppPresence::Missing => (None, None, None, false, UpdateStatus::NotInstalled),
+            LocalAppPresence::Missing => (false, None, None, false, UpdateStatus::NotInstalled),
             LocalAppPresence::InstalledRegistry {
                 version,
-                hive,
                 can_uninstall,
             } => {
                 let version_label = if version == "неизвестно" {
@@ -1036,8 +1508,8 @@ fn build_local_dto(app: &AppConfig, presence: LocalAppPresence) -> AppStatusDto 
                         .unwrap_or(version)
                 };
                 (
+                    true,
                     Some(version_label),
-                    Some(hive.to_string()),
                     None,
                     can_uninstall,
                     UpdateStatus::Unchecked,
@@ -1048,8 +1520,8 @@ fn build_local_dto(app: &AppConfig, presence: LocalAppPresence) -> AppStatusDto 
                     .map(|v| v.clean)
                     .unwrap_or(version);
                 (
+                    true,
                     Some(version_label),
-                    Some("Загрузки".to_string()),
                     Some(file_path),
                     true,
                     UpdateStatus::Unchecked,
@@ -1069,10 +1541,10 @@ fn build_local_dto(app: &AppConfig, presence: LocalAppPresence) -> AppStatusDto 
         install_mode,
         is_interactive_installer: install_mode == InstallMode::Interactive,
         can_uninstall,
+        is_installed,
         installed_version,
         latest_version: None,
         latest_tag: None,
-        registry_source,
         download_file_path,
         status,
         error_message: None,
@@ -1126,9 +1598,10 @@ fn build_checked_dto(
         Ok(ver) => ver,
         Err(err) => {
             if local_raw == "неизвестно" {
-                // Оставляем возможность обновить программу поверх, даже если локальная версия не определилась.
+                // Не включаем в «Обновить всё» программу с неопределённой локальной версией;
+                // статус `Unchecked` оставляет кнопку «Обновить» доступной и честно отражает состояние.
                 dto.installed_version = Some("неизвестно".to_string());
-                dto.status = UpdateStatus::UpdateAvailable;
+                dto.status = UpdateStatus::Unchecked;
                 dto.error_message = None;
                 return dto;
             }
@@ -1153,6 +1626,23 @@ fn build_checked_dto(
 mod tests {
     use super::*;
 
+    fn sample_app() -> AppConfig {
+        serde_json::from_value(serde_json::json!({
+            "id": "obs-studio",
+            "name": "OBS Studio",
+            "category": "Медиа",
+            "description": "Запись экрана",
+            "registry_patterns": ["OBS Studio*"],
+            "process_name": "obs64.exe",
+            "extra_process_names": [],
+            "repo": "obsproject/obs-studio",
+            "installer_mask": "OBS-Studio-*.exe",
+            "installer_exclude": [],
+            "silent_args": ["/S"]
+        }))
+        .expect("deserialize sample AppConfig")
+    }
+
     #[test]
     fn validates_external_https_urls_strictly() {
         assert_eq!(
@@ -1163,56 +1653,132 @@ mod tests {
             validate_external_https_url("  https://www.videolan.org/vlc/ ").ok(),
             Some("https://www.videolan.org/vlc/".to_string())
         );
+        assert_eq!(
+            validate_external_https_url("https://translate.google.com/").ok(),
+            Some("https://translate.google.com/".to_string())
+        );
+        assert_eq!(
+            validate_external_https_url("https://github.com:443/ip7z/7zip").ok(),
+            Some("https://github.com/ip7z/7zip".to_string())
+        );
 
         assert!(validate_external_https_url("http://www.voidtools.com/").is_err());
         assert!(validate_external_https_url("file:///C:/Windows/win.ini").is_err());
         assert!(validate_external_https_url("javascript:alert(1)").is_err());
         assert!(validate_external_https_url("https://user:pass@github.com/a/b").is_err());
         assert!(validate_external_https_url("https://github.com/a\"b").is_err());
+        assert!(validate_external_https_url("https://github.com:8443/o/r").is_err());
+        assert!(validate_external_https_url("https://127.0.0.1/").is_err());
+        assert!(validate_external_https_url("https://2130706433/").is_err());
+        assert!(validate_external_https_url("https://localhost/").is_err());
+        assert!(validate_external_https_url("https://sub.localhost/").is_err());
+        assert!(validate_external_https_url("https://printer.local/").is_err());
+        assert!(validate_external_https_url("https://192.168.1.1/").is_err());
+        assert!(validate_external_https_url("https://10.0.0.1/").is_err());
+        assert!(validate_external_https_url("https://172.16.0.1/").is_err());
+        assert!(validate_external_https_url("https://169.254.169.254/").is_err());
+        assert!(validate_external_https_url("https://100.64.0.1/").is_err());
+        assert!(validate_external_https_url("https://[::1]/").is_err());
+        assert!(validate_external_https_url("https://[::ffff:127.0.0.1]/").is_err());
+        assert!(validate_external_https_url("https://[fe80::1]/").is_err());
+        assert!(validate_external_https_url("https://[fc00::1]/").is_err());
         assert!(validate_external_https_url("").is_err());
     }
 
     #[test]
-    fn handles_unknown_registry_version_without_panicking_or_dropping_app() {
-        let app = AppConfig {
-            id: "obs-studio".to_string(),
-            name: "OBS Studio".to_string(),
-            category: "Медиа".to_string(),
-            description: "Запись экрана".to_string(),
-            registry_patterns: vec!["OBS Studio*".to_string()],
-            registry_pattern: None,
-            process_name: "obs64.exe".to_string(),
-            extra_process_names: vec![],
-            repo: Some("obsproject/obs-studio".to_string()),
-            installer_mask: "OBS-Studio-*.exe".to_string(),
-            installer_exclude: vec![],
-            silent_args: vec!["/S".to_string()],
-            install_mode: None,
-            homepage_url: None,
-            source: None,
+    fn missing_app_reports_is_installed_false_even_on_error() {
+        let app = sample_app();
+        let dto = build_checked_dto(
+            &app,
+            LocalAppPresence::Missing,
+            Err("GitHub вернул HTTP 500".to_string()),
+        );
+        assert!(matches!(dto.status, UpdateStatus::Error));
+        assert!(!dto.is_installed);
+        assert_eq!(dto.error_message.as_deref(), Some("GitHub вернул HTTP 500"));
+    }
+
+    #[test]
+    fn serializes_install_cancel_reason_snake_case() {
+        let dl = InstallFailureDto {
+            message: "Скачивание отменено".to_string(),
+            fallback_tag: None,
+            fallback_version: None,
+            cancelled: true,
+            cancel_reason: Some(InstallCancelReason::DownloadCancelled),
         };
+        let inst = InstallFailureDto {
+            message: "Установка отменена".to_string(),
+            fallback_tag: None,
+            fallback_version: None,
+            cancelled: true,
+            cancel_reason: Some(InstallCancelReason::InstallCancelled),
+        };
+        assert_eq!(
+            serde_json::to_value(&dl).expect("serialize dl")["cancel_reason"],
+            "download_cancelled"
+        );
+        assert_eq!(
+            serde_json::to_value(&inst).expect("serialize inst")["cancel_reason"],
+            "install_cancelled"
+        );
+    }
+
+    #[test]
+    fn tracks_pending_reboot_apps_persistently_until_restart() {
+        let state = PendingRebootApps::new();
+        assert!(!state.contains("7zip"));
+        state.mark("7zip");
+        assert!(state.contains("7zip"));
+        assert!(!state.contains("vlc"));
+        assert!(state.snapshot().contains("7zip"));
+    }
+
+    #[test]
+    fn validates_version_key_for_translation() {
+        assert_eq!(validate_version_key(" v1.2.3 ").ok(), Some("v1.2.3"));
+        assert!(validate_version_key("   ").is_err());
+        assert!(validate_version_key("v1\n2").is_err());
+        assert!(validate_version_key(&"a".repeat(MAX_VERSION_KEY_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn handles_unknown_registry_version_without_panicking_or_marking_update_available() {
+        let app = sample_app();
 
         let presence = LocalAppPresence::InstalledRegistry {
             version: "неизвестно".to_string(),
-            hive: "HKLM (64-bit)",
             can_uninstall: true,
         };
 
         let local_dto = build_local_dto(&app, presence);
+        assert!(local_dto.is_installed);
         assert_eq!(local_dto.installed_version.as_deref(), Some("неизвестно"));
         assert!(matches!(local_dto.status, UpdateStatus::Unchecked));
 
         let checked_presence = LocalAppPresence::InstalledRegistry {
             version: "неизвестно".to_string(),
-            hive: "HKLM (64-bit)",
             can_uninstall: true,
         };
-        let checked_dto =
-            build_checked_dto(&app, checked_presence, Ok(("31.0.3".to_string(), "31.0.3".to_string())));
-        assert!(matches!(checked_dto.status, UpdateStatus::UpdateAvailable));
+        let checked_dto = build_checked_dto(
+            &app,
+            checked_presence,
+            Ok(("31.0.3".to_string(), "31.0.3".to_string())),
+        );
+        assert!(checked_dto.is_installed);
+        assert!(matches!(checked_dto.status, UpdateStatus::Unchecked));
         assert_eq!(checked_dto.installed_version.as_deref(), Some("неизвестно"));
         assert_eq!(checked_dto.latest_version.as_deref(), Some("31.0.3"));
         assert!(checked_dto.error_message.is_none());
+
+        let toast_label = format_install_success_label(
+            "OBS Studio",
+            Some("неизвестно"),
+            Some("31.0.3"),
+            false,
+        );
+        assert_eq!(toast_label, "OBS Studio 31.0.3");
+        assert!(!toast_label.contains("неизвестно"));
     }
 
     #[tokio::test]
@@ -1232,6 +1798,34 @@ mod tests {
         assert!(cache.get(&requested_key).await.is_none());
         let resolved_key = build_release_notes_cache_key("app", None, Some("1.1.0"));
         assert_eq!(cache.get(&resolved_key).await, Some(notes));
+    }
+
+    #[tokio::test]
+    async fn caches_release_notes_with_entry_limit_and_latest_ttl() {
+        let cache = ReleaseNotesCache::new();
+        let latest_notes = ReleaseNotesResult {
+            app_id: "app".to_string(),
+            version: "1.0.0".to_string(),
+            body_markdown: "- Notes".to_string(),
+            release_url: "https://github.com/o/r/releases/tag/v1.0.0".to_string(),
+            is_empty: false,
+        };
+
+        let expired_time = Instant::now()
+            .checked_sub(RELEASE_NOTES_LATEST_TTL + Duration::from_secs(5))
+            .expect("subtract ttl");
+        cache
+            .insert_at("app::latest".to_string(), latest_notes.clone(), expired_time)
+            .await;
+        assert!(cache.get("app::latest").await.is_none());
+
+        for idx in 0..(RELEASE_NOTES_CACHE_MAX_ENTRIES + 5) {
+            cache
+                .insert(format!("app-{idx}::1.0.0"), latest_notes.clone())
+                .await;
+        }
+        let len = cache.entries.read().await.len();
+        assert!(len <= RELEASE_NOTES_CACHE_MAX_ENTRIES);
     }
 
     #[tokio::test]

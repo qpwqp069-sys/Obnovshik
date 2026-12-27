@@ -22,11 +22,11 @@ export interface AppStatusDto {
   installed_version: string | null;
   latest_version: string | null;
   latest_tag: string | null;
-  registry_source: string | null;
   download_file_path: string | null;
   status: UpdateStatus;
   error_message: string | null;
   reboot_required: boolean;
+  is_installed: boolean;
 }
 
 export type InstallStage =
@@ -49,11 +49,21 @@ export interface InstallProgressEvent {
   fallback_version: string | null;
 }
 
+export type InstallCancelReason = "download_cancelled" | "install_cancelled";
+
 export interface InstallFailurePayload {
   message: string;
   fallback_tag?: string | null;
   fallback_version?: string | null;
   cancelled?: boolean;
+  cancel_reason?: InstallCancelReason | null;
+}
+
+export type OpenFolderErrorCode = "file_missing" | "invalid_path" | "launch_failed";
+
+export interface OpenFolderFailurePayload {
+  code: OpenFolderErrorCode;
+  message: string;
 }
 
 export interface AppTaskState {

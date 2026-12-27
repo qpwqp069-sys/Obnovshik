@@ -15,14 +15,17 @@ interface LogViewerModalProps {
 
 const COPY_FEEDBACK_TIMEOUT_MS = 2000;
 
-function legacyCopyToClipboard(text: string): boolean {
+function legacyCopyToClipboard(
+  text: string,
+  container?: HTMLElement | null
+): boolean {
   const previousFocus = document.activeElement as HTMLElement | null;
   const field = document.createElement("textarea");
   field.value = text;
   field.setAttribute("readonly", "");
   field.style.cssText =
     "position:fixed;inset-block-start:0;inset-inline-start:0;opacity:0;pointer-events:none;";
-  document.body.append(field);
+  (container ?? document.body).append(field);
   field.select();
 
   try {
@@ -178,7 +181,7 @@ export function LogViewerModal({
       await navigator.clipboard.writeText(payload);
       reportCopyOutcome(true);
     } catch {
-      const fallbackOk = legacyCopyToClipboard(payload);
+      const fallbackOk = legacyCopyToClipboard(payload, dialogRef.current);
       reportCopyOutcome(fallbackOk);
     }
   };
@@ -200,12 +203,12 @@ export function LogViewerModal({
               <FileText className="h-4 w-4" aria-hidden="true" />
             </div>
             <div className="min-w-0">
-              <h1
+              <h2
                 id="log-viewer-title"
                 className="truncate text-base font-semibold text-[#f5f5f5]"
               >
                 Диагностический лог
-              </h1>
+              </h2>
               <p className="truncate text-xs text-[#9c9c9c]">
                 %LOCALAPPDATA%\Obnovshik\obnovshik.log
               </p>

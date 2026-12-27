@@ -3,11 +3,12 @@
     "id": "notepad-plus-plus",
     "name": "Notepad++",
     "category": "Разработка",
-    "description": "Быстрый текстовый редактор и редактор исходного кода с подсветкой синтаксиса.",
-    "registry_patterns": ["Notepad++ (64-bit x64)*", "Notepad++*"],
+    "description": "Быстрый текстовый редактор и редактор исходного кода с подсветкой синтаксиса (устанавливается с /noUpdater, без встроенного автообновлятора).",
+    "registry_patterns": ["Notepad++*"],
     "process_name": "notepad++.exe",
     "repo": "notepad-plus-plus/notepad-plus-plus",
     "installer_mask": "npp.*.Installer.x64.exe",
+    "install_mode": "silent",
     "silent_args": ["/S", "/noUpdater"]
   },
   {
@@ -19,6 +20,7 @@
     "process_name": "ShareX.exe",
     "repo": "ShareX/ShareX",
     "installer_mask": "ShareX-*-setup-x64.exe",
+    "install_mode": "silent",
     "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NORUN"]
   },
   {
@@ -30,6 +32,7 @@
     "process_name": "obs64.exe",
     "repo": "obsproject/obs-studio",
     "installer_mask": "OBS-Studio-*-Windows-x64-Installer.exe",
+    "install_mode": "silent",
     "silent_args": ["/S"]
   },
   {
@@ -39,8 +42,11 @@
     "description": "Легкий и быстрый архиватор с поддержкой форматов 7z, zip, rar и tar.",
     "registry_patterns": ["7-Zip*"],
     "process_name": "7zFM.exe",
+    "extra_process_names": ["7zG.exe"],
+    "scoped_process_names": ["7z.exe"],
     "repo": "ip7z/7zip",
     "installer_mask": "7z*-x64.exe",
+    "install_mode": "silent",
     "silent_args": ["/S"]
   },
   {
@@ -52,6 +58,7 @@
     "process_name": "Telegram.exe",
     "repo": "telegramdesktop/tdesktop",
     "installer_mask": "td-setup-win-x64-*.exe",
+    "install_mode": "silent",
     "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
   },
   {
@@ -61,9 +68,21 @@
     "description": "Набор системных утилит от Microsoft для продуктивной работы в Windows.",
     "registry_patterns": ["PowerToys*", "Microsoft PowerToys*"],
     "process_name": "PowerToys.exe",
+    "extra_process_names": [
+      "PowerToys.Awake.exe",
+      "PowerToys.FancyZones.exe",
+      "PowerToys.ColorPickerUI.exe",
+      "PowerToys.AlwaysOnTop.exe",
+      "PowerToys.PowerLauncher.exe",
+      "PowerToys.PowerOCR.exe",
+      "PowerToys.Peek.UI.exe",
+      "PowerToys.KeyboardManagerEngine.exe",
+      "PowerToys.Settings.exe"
+    ],
     "repo": "microsoft/PowerToys",
     "installer_mask": "PowerToysSetup-*-x64.exe",
-    "silent_args": ["/quiet", "/norestart"]
+    "install_mode": "silent",
+    "silent_args": ["/install", "/quiet", "/norestart"]
   },
   {
     "id": "localsend",
@@ -74,6 +93,7 @@
     "process_name": "localsend_app.exe",
     "repo": "localsend/localsend",
     "installer_mask": "LocalSend-[0-9]*-windows-x86-64.exe",
+    "install_mode": "silent",
     "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
   },
   {
@@ -83,8 +103,10 @@
     "description": "Локальный менеджер паролей с открытым исходным кодом и шифрованием базы.",
     "registry_patterns": ["KeePassXC*"],
     "process_name": "KeePassXC.exe",
+    "extra_process_names": ["keepassxc-proxy.exe"],
     "repo": "keepassxreboot/keepassxc",
     "installer_mask": "KeePassXC-*-x64.msi",
+    "install_mode": "silent",
     "silent_args": []
   },
   {
@@ -96,6 +118,7 @@
     "process_name": "Audacity.exe",
     "repo": "audacity/audacity",
     "installer_mask": "audacity-win-*-x86_64.msi",
+    "install_mode": "silent",
     "silent_args": []
   },
   {
@@ -107,6 +130,7 @@
     "process_name": "HandBrake.exe",
     "repo": "HandBrake/HandBrake",
     "installer_mask": "HandBrake-*-x86_64-Win_GUI.exe",
+    "install_mode": "silent",
     "silent_args": ["/S"]
   },
   {
@@ -116,10 +140,12 @@
     "description": "Распределенная система контроля версий Git и утилиты командной строки.",
     "registry_patterns": ["Git", "Git version *"],
     "process_name": "git.exe",
-    "extra_process_names": ["bash.exe", "mintty.exe"],
+    "extra_process_names": ["git-bash.exe", "git-credential-manager.exe"],
+    "scoped_process_names": ["bash.exe", "mintty.exe", "ssh-agent.exe", "gpg-agent.exe"],
     "repo": "git-for-windows/git",
     "installer_mask": "Git-*-64-bit.exe",
-    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCANCEL"]
+    "install_mode": "silent",
+    "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCANCEL", "/CLOSEAPPLICATIONS"]
   },
   {
     "id": "playnite",
@@ -128,8 +154,10 @@
     "description": "Единый менеджер игровой библиотеки с поддержкой Steam, Epic и эмуляторов.",
     "registry_patterns": ["Playnite*"],
     "process_name": "Playnite.DesktopApp.exe",
+    "extra_process_names": ["Playnite.FullscreenApp.exe"],
     "repo": "JosefNemec/Playnite",
-    "installer_mask": "Playnite*.exe",
+    "installer_mask": "Playnite[0-9]*.exe",
+    "install_mode": "silent",
     "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
   },
   {
@@ -141,6 +169,7 @@
     "process_name": "copyq.exe",
     "repo": "hluk/CopyQ",
     "installer_mask": "copyq-*-setup.exe",
+    "install_mode": "silent",
     "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
   },
   {
@@ -152,6 +181,7 @@
     "process_name": "BCUninstaller.exe",
     "repo": "BCUninstaller/Bulk-Crap-Uninstaller",
     "installer_mask": "BCUninstaller_*_setup.exe",
+    "install_mode": "silent",
     "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
   },
   {
@@ -161,8 +191,10 @@
     "description": "Клиент для создания и подключения к собственным защищенным VPN-серверам.",
     "registry_patterns": ["AmneziaVPN*", "Amnezia VPN*"],
     "process_name": "AmneziaVPN.exe",
+    "extra_process_names": ["AmneziaVPN-service.exe"],
     "repo": "amnezia-vpn/amnezia-client",
     "installer_mask": "AmneziaVPN_*_windows_x64.exe",
+    "install_mode": "interactive",
     "silent_args": []
   },
   {
@@ -192,10 +224,9 @@
     "name": "Rufus",
     "category": "Утилиты",
     "description": "Компактная портативная утилита для создания загрузочных USB-накопителей.",
-    "process_name": "",
     "repo": "pbatard/rufus",
     "installer_mask": "rufus-*.exe",
-    "installer_exclude": ["*p.exe", "*_arm64*", "*_x86*", "*.sig"],
+    "installer_exclude": ["*p.exe", "*_arm64*", "*_x86*"],
     "install_mode": "download"
   },
   {
@@ -219,7 +250,7 @@
     "process_name": "qbittorrent.exe",
     "repo": "qbittorrent/qBittorrent",
     "installer_mask": "qbittorrent_*_x64_setup.exe",
-    "installer_exclude": ["*_lt12*", "*.asc"],
+    "installer_exclude": ["*_lt12*"],
     "install_mode": "silent",
     "silent_args": ["/S"]
   },
@@ -270,6 +301,7 @@
     "homepage_url": "https://diskanalyzer.com/",
     "registry_patterns": ["WizTree*"],
     "process_name": "WizTree64.exe",
+    "extra_process_names": ["WizTree.exe"],
     "install_mode": "silent",
     "silent_args": ["/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
     "source": {
@@ -278,6 +310,7 @@
       "version_regex": "files/wiztree_([0-9]+_[0-9]+(?:_[0-9]+)?)_setup\\.exe",
       "version_underscore_to_dot": true,
       "download_url_regex": "href=\"(files/wiztree_[0-9_]+_setup\\.exe)\"",
+      "force_https": true,
       "allowed_hosts": ["diskanalyzer.com", "antibodysoftware-17031.kxcdn.com"]
     }
   }

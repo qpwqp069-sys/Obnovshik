@@ -1,16 +1,22 @@
 use std::cmp::Ordering;
 
-/// Компонент пререлизного суффикса версии (например, `beta`, `1`, `rc`).
+/// Компонент пререлизного или пост-релизного суффикса версии.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PreReleaseToken {
-    Numeric(u64),
+    /// Ранг стадии (`snapshot` < `nightly` < `dev` < `canary` < `experimental` < `test` < `alpha` < `beta` < `milestone` < `insider` < `preview` < `rc`).
+    Stage(u8),
+    /// Произвольное неотрицательное целое число в каноническом виде без ведущих нулей (`"0"` для нуля).
+    Numeric(String),
     Alpha(String),
 }
 
 impl Ord for PreReleaseToken {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Stage(a), Self::Stage(b)) => a.cmp(b),
+            (Self::Stage(_), _) => Ordering::Less,
+            (_, Self::Stage(_)) => Ordering::Greater,
+            (Self::Numeric(a), Self::Numeric(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
             (Self::Numeric(_), Self::Alpha(_)) => Ordering::Less,
             (Self::Alpha(_), Self::Numeric(_)) => Ordering::Greater,
             (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
@@ -24,18 +30,46 @@ impl PartialOrd for PreReleaseToken {
     }
 }
 
+/// Квалификатор релиза: пререлиз < стабильный релиз < пост-релиз (`hotfix`, `patch`, `p`, `r`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReleaseQualifier {
+    Pre(Vec<PreReleaseToken>),
+    Stable,
+    Post(Vec<PreReleaseToken>),
+}
+
+impl Ord for ReleaseQualifier {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Pre(a), Self::Pre(b)) => a.cmp(b),
+            (Self::Pre(_), Self::Stable | Self::Post(_)) => Ordering::Less,
+            (Self::Stable, Self::Pre(_)) => Ordering::Greater,
+            (Self::Stable, Self::Stable) => Ordering::Equal,
+            (Self::Stable, Self::Post(_)) => Ordering::Less,
+            (Self::Post(_), Self::Pre(_) | Self::Stable) => Ordering::Greater,
+            (Self::Post(a), Self::Post(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for ReleaseQualifier {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Нормализованная версия программы для численного сравнения.
 #[derive(Debug, Clone)]
 pub struct NormalizedVersion {
     pub parts: Vec<u64>,
-    prerelease: Option<Vec<PreReleaseToken>>,
+    qualifier: ReleaseQualifier,
     pub clean: String,
 }
 
 impl PartialEq for NormalizedVersion {
     fn eq(&self, other: &Self) -> bool {
         trimmed_parts(&self.parts) == trimmed_parts(&other.parts)
-            && self.prerelease == other.prerelease
+            && self.qualifier == other.qualifier
     }
 }
 
@@ -53,13 +87,7 @@ impl Ord for NormalizedVersion {
         if base_ord != Ordering::Equal {
             return base_ord;
         }
-        // По правилам SemVer стабильный релиз (`None`) всегда новее пререлиза (`Some(...)`).
-        match (&self.prerelease, &other.prerelease) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) => a.cmp(b),
-        }
+        self.qualifier.cmp(&other.qualifier)
     }
 }
 
@@ -80,13 +108,82 @@ fn strip_prefix_case_insensitive<'a>(input: &'a str, prefix: &str) -> Option<&'a
     }
 }
 
-/// Убирает префиксы (`v`, `ver`, `release-`, `rel-`, `<Name>-`), отбрасывает пререлизный суффикс,
-/// корректно обрабатывает суффикс `.windows.<N>` и приводит компоненты к `Vec<u64>`.
+fn prerelease_stage_rank(word: &str) -> Option<u8> {
+    match word {
+        "snapshot" => Some(5),
+        "nightly" => Some(7),
+        "dev" => Some(8),
+        "canary" => Some(9),
+        "experimental" | "exp" => Some(12),
+        "test" => Some(14),
+        "alpha" | "a" => Some(20),
+        "beta" | "b" => Some(30),
+        "milestone" | "m" => Some(34),
+        "insider" => Some(36),
+        "preview" | "pre" => Some(40),
+        "rc" => Some(50),
+        _ => None,
+    }
+}
+
+fn is_leading_prerelease_prefix(word: &str) -> bool {
+    matches!(
+        word,
+        "snapshot"
+            | "nightly"
+            | "dev"
+            | "canary"
+            | "experimental"
+            | "test"
+            | "alpha"
+            | "beta"
+            | "milestone"
+            | "insider"
+            | "preview"
+            | "pre"
+            | "rc"
+    )
+}
+
+fn post_release_stage_rank(word: &str) -> Option<u8> {
+    match word {
+        "r" => Some(1),
+        "p" | "patch" => Some(2),
+        "hf" | "hotfix" => Some(3),
+        _ => None,
+    }
+}
+
+fn is_ignorable_platform_suffix(lower: &str) -> bool {
+    matches!(
+        lower,
+        "win"
+            | "win32"
+            | "win64"
+            | "windows"
+            | "x64"
+            | "x86"
+            | "amd64"
+            | "arm64"
+            | "setup"
+            | "installer"
+            | "portable"
+            | "stable"
+            | "release"
+            | "final"
+    )
+}
+
+/// Убирает префиксы (`v`, `ver`, `release-`, `rel-`, `<Name>-`), сохраняет пререлизные префиксы
+/// (например `beta-1.2.3`), корректно обрабатывает даты CalVer (`YYYY-MM-DD`), суффиксы `.windows.<N>`,
+/// пререлизы (`dev` < `alpha` < `beta` < `preview` < `rc` < `stable`) и пост-релизы (`hotfix`, `patch`, `p`, `r`).
 pub fn normalize_version(raw: &str) -> Result<NormalizedVersion, String> {
     let mut s = raw.trim();
     if s.is_empty() {
         return Err("Пустая строка версии".to_string());
     }
+
+    let mut leading_prerelease: Vec<String> = Vec::new();
 
     for _ in 0..3 {
         let trimmed = s.trim_start();
@@ -113,7 +210,13 @@ pub fn normalize_version(raw: &str) -> Result<NormalizedVersion, String> {
                 && head.chars().all(|c| c.is_ascii_alphabetic())
                 && !tail.is_empty()
             {
-                s = tail;
+                let lower_head = head.to_ascii_lowercase();
+                if is_leading_prerelease_prefix(&lower_head) {
+                    leading_prerelease.push(lower_head);
+                    s = tail;
+                } else {
+                    s = tail;
+                }
             } else {
                 break;
             }
@@ -123,10 +226,30 @@ pub fn normalize_version(raw: &str) -> Result<NormalizedVersion, String> {
     }
 
     let without_build = s.split('+').next().unwrap_or("").trim();
-    let (core_raw, pre_raw) = match without_build.split_once('-') {
-        Some((base, tail)) => (base.trim(), Some(tail.trim())),
-        None => (without_build, None),
-    };
+    if without_build.is_empty() {
+        return Err(format!("Не удалось выделить числовую версию из \"{raw}\""));
+    }
+
+    // Сначала распознаём даты CalVer вида `YYYY-MM-DD` (с опциональным суффиксом после `-` или `_`),
+    // чтобы не обрезать `2026-01-15` до одного года `2026`.
+    if let Some((cal_parts, cal_clean, pre_tail)) = try_parse_calver_date(without_build) {
+        let combined_pre = combine_prerelease_strings(&leading_prerelease, pre_tail);
+        let (qualifier, suffix_display) = match combined_pre.as_deref() {
+            Some(pre_str) => parse_release_qualifier(pre_str),
+            None => (ReleaseQualifier::Stable, None),
+        };
+        let clean = match suffix_display {
+            Some(suf) => format!("{cal_clean}-{suf}"),
+            None => cal_clean,
+        };
+        return Ok(NormalizedVersion {
+            parts: cal_parts,
+            qualifier,
+            clean,
+        });
+    }
+
+    let (core_raw, pre_raw) = split_core_and_suffix(without_build);
     if core_raw.is_empty() {
         return Err(format!("Не удалось выделить числовую версию из \"{raw}\""));
     }
@@ -135,54 +258,181 @@ pub fn normalize_version(raw: &str) -> Result<NormalizedVersion, String> {
 
     let mut parts = parse_numeric_segments(numeric_base, raw)?;
     let mut clean = numeric_base.to_string();
+    let mut windows_zero_qualifier: Option<ReleaseQualifier> = None;
 
     if let Some(patch) = windows_patch {
-        if patch > 1 {
+        if patch == 0 {
+            windows_zero_qualifier = Some(ReleaseQualifier::Pre(vec![
+                PreReleaseToken::Stage(0),
+                PreReleaseToken::Alpha("windows".to_string()),
+                PreReleaseToken::Numeric("0".to_string()),
+            ]));
+            clean = format!("{numeric_base}.windows.0");
+        } else if patch > 1 {
+            // Убираем хвостовые нули перед добавлением номера Windows-сборки,
+            // чтобы `v2.47.1.0.windows.2` совпадало с `v2.47.1.windows.2`.
+            while parts.len() > 1 && parts.last() == Some(&0) {
+                parts.pop();
+            }
             parts.push(patch);
-            clean = format!("{numeric_base}.{patch}");
+            clean = parts
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
         }
     }
 
-    let prerelease = pre_raw.and_then(parse_prerelease_tokens);
-    if let Some(pre_str) = pre_raw.filter(|_| prerelease.is_some()) {
-        clean = format!("{clean}-{pre_str}");
+    let combined_pre = combine_prerelease_strings(&leading_prerelease, pre_raw);
+    let (qualifier, suffix_display) = match combined_pre.as_deref() {
+        Some(pre_str) => parse_release_qualifier(pre_str),
+        None => match windows_zero_qualifier {
+            Some(q) => (q, None),
+            None => (ReleaseQualifier::Stable, None),
+        },
+    };
+    if let Some(suf) = suffix_display {
+        clean = format!("{clean}-{suf}");
     }
 
     Ok(NormalizedVersion {
         parts,
-        prerelease,
+        qualifier,
         clean,
     })
 }
 
-fn parse_prerelease_tokens(pre_raw: &str) -> Option<Vec<PreReleaseToken>> {
+fn try_parse_calver_date(input: &str) -> Option<(Vec<u64>, String, Option<&str>)> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year_str = input.get(0..4)?;
+    let month_str = input.get(5..7)?;
+    let day_str = input.get(8..10)?;
+    if !year_str.bytes().all(|b| b.is_ascii_digit())
+        || !month_str.bytes().all(|b| b.is_ascii_digit())
+        || !day_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let year = year_str.parse::<u64>().ok()?;
+    let month = month_str.parse::<u64>().ok()?;
+    let day = day_str.parse::<u64>().ok()?;
+    if !(1900..=2999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let rest = input.get(10..)?;
+    if rest.is_empty() {
+        return Some((
+            vec![year, month, day],
+            format!("{year_str}-{month_str}-{day_str}"),
+            None,
+        ));
+    }
+    if let Some(after_sep) = rest.strip_prefix(['-', '_']) {
+        let trimmed = after_sep.trim();
+        return Some((
+            vec![year, month, day],
+            format!("{year_str}-{month_str}-{day_str}"),
+            (!trimmed.is_empty()).then_some(trimmed),
+        ));
+    }
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let mut parts = vec![year, month, day];
+        let (dot_core, dot_pre) = split_core_and_suffix(after_dot);
+        if dot_core.is_empty() {
+            return None;
+        }
+        for seg in dot_core.split('.') {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            parts.push(seg.parse::<u64>().ok()?);
+        }
+        return Some((
+            parts,
+            format!("{year_str}-{month_str}-{day_str}.{dot_core}"),
+            dot_pre,
+        ));
+    }
+
+    None
+}
+
+fn split_core_and_suffix(without_build: &str) -> (&str, Option<&str>) {
+    if let Some(idx) = without_build.find(['-', '_']) {
+        let base = without_build.get(..idx).unwrap_or("").trim();
+        let tail = without_build
+            .get(idx + 1..)
+            .unwrap_or("")
+            .trim();
+        (base, (!tail.is_empty()).then_some(tail))
+    } else {
+        (without_build, None)
+    }
+}
+
+fn combine_prerelease_strings(leading: &[String], trailing: Option<&str>) -> Option<String> {
+    match (leading.is_empty(), trailing.map(str::trim).filter(|s| !s.is_empty())) {
+        (true, None) => None,
+        (true, Some(t)) => Some(t.to_string()),
+        (false, None) => Some(leading.join(".")),
+        (false, Some(t)) => Some(format!("{}.{t}", leading.join("."))),
+    }
+}
+
+fn parse_release_qualifier(pre_raw: &str) -> (ReleaseQualifier, Option<String>) {
     let trimmed = pre_raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return (ReleaseQualifier::Stable, None);
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    let known_prefix = [
-        "alpha", "beta", "rc", "preview", "pre", "dev", "nightly", "canary", "snapshot", "test",
-    ]
-    .iter()
-    .any(|kw| {
-        if let Some(rest) = lower.strip_prefix(kw) {
-            rest.is_empty()
-                || rest
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
-        } else {
-            false
-        }
-    });
-
-    if !known_prefix {
-        return None;
+    if is_ignorable_platform_suffix(&lower) {
+        return (ReleaseQualifier::Stable, None);
     }
 
-    let mut tokens = Vec::new();
+    let raw_tokens = tokenize_suffix(&lower);
+    if raw_tokens.is_empty() {
+        return (ReleaseQualifier::Stable, None);
+    }
+
+    if let Some(SuffixHead::Word(first_word)) = raw_tokens.first() {
+        if let Some(post_rank) = post_release_stage_rank(first_word) {
+            let mut tokens = Vec::with_capacity(raw_tokens.len());
+            tokens.push(PreReleaseToken::Stage(post_rank));
+            push_remaining_tokens(&mut tokens, &raw_tokens[1..]);
+            return (ReleaseQualifier::Post(tokens), Some(trimmed.to_string()));
+        }
+        if let Some(pre_rank) = prerelease_stage_rank(first_word) {
+            let mut tokens = Vec::with_capacity(raw_tokens.len());
+            tokens.push(PreReleaseToken::Stage(pre_rank));
+            push_remaining_tokens(&mut tokens, &raw_tokens[1..]);
+            return (ReleaseQualifier::Pre(tokens), Some(trimmed.to_string()));
+        }
+    }
+
+    // Неизвестный суффикс не отбрасываем молча: помещаем ниже стабильного релиза
+    // с минимальным рангом стадии, чтобы не выдавать его за финальную версию.
+    let mut tokens = Vec::with_capacity(raw_tokens.len() + 1);
+    tokens.push(PreReleaseToken::Stage(0));
+    push_remaining_tokens(&mut tokens, &raw_tokens);
+    (ReleaseQualifier::Pre(tokens), Some(trimmed.to_string()))
+}
+
+enum SuffixHead {
+    Word(String),
+    Number(String),
+}
+
+fn tokenize_suffix(lower: &str) -> Vec<SuffixHead> {
+    let mut out = Vec::new();
     for segment in lower.split(['.', '-', '_']) {
         if segment.is_empty() {
             continue;
@@ -199,9 +449,9 @@ fn parse_prerelease_tokens(pre_raw: &str) -> Option<Vec<PreReleaseToken>> {
                         break;
                     }
                 }
-                if let Ok(val) = num_str.parse::<u64>() {
-                    tokens.push(PreReleaseToken::Numeric(val));
-                }
+                let stripped = num_str.trim_start_matches('0');
+                let canonical = if stripped.is_empty() { "0" } else { stripped };
+                out.push(SuffixHead::Number(canonical.to_string()));
             } else {
                 let mut alpha = String::new();
                 while let Some(&a) = chars.peek() {
@@ -213,13 +463,27 @@ fn parse_prerelease_tokens(pre_raw: &str) -> Option<Vec<PreReleaseToken>> {
                     }
                 }
                 if !alpha.is_empty() {
-                    tokens.push(PreReleaseToken::Alpha(alpha));
+                    out.push(SuffixHead::Word(alpha));
                 }
             }
         }
     }
+    out
+}
 
-    (!tokens.is_empty()).then_some(tokens)
+fn push_remaining_tokens(out: &mut Vec<PreReleaseToken>, rest: &[SuffixHead]) {
+    for item in rest {
+        match item {
+            SuffixHead::Number(n) => out.push(PreReleaseToken::Numeric(n.clone())),
+            SuffixHead::Word(w) => {
+                if let Some(rank) = prerelease_stage_rank(w) {
+                    out.push(PreReleaseToken::Stage(rank));
+                } else {
+                    out.push(PreReleaseToken::Alpha(w.clone()));
+                }
+            }
+        }
+    }
 }
 
 fn split_windows_tag_suffix<'a>(core_raw: &'a str) -> Result<(&'a str, Option<u64>), String> {
@@ -290,6 +554,15 @@ mod tests {
         assert_eq!(git2.clean, "2.47.1.2");
         assert!(git2 > normalize_version("2.47.1")?);
 
+        let git2_padded = normalize_version("v2.47.1.0.windows.2")?;
+        assert_eq!(git2_padded, git2);
+        assert_eq!(git2_padded.clean, "2.47.1.2");
+
+        let git0 = normalize_version("v2.47.1.windows.0")?;
+        let git1_same = normalize_version("v2.47.1.windows.1")?;
+        assert!(git0 < git1_same);
+        assert!(git1_same < git2);
+
         let zip_old = normalize_version("26.03")?;
         let zip_new = normalize_version("26.06")?;
         assert_eq!(zip_old.clean, "26.03");
@@ -347,26 +620,101 @@ mod tests {
 
     #[test]
     fn orders_stable_version_above_prereleases() -> Result<(), String> {
+        let snapshot = normalize_version("1.2.3-snapshot")?;
+        let nightly = normalize_version("1.2.3-nightly")?;
+        let dev = normalize_version("1.2.3-dev")?;
+        let canary = normalize_version("1.2.3-canary")?;
+        let exp = normalize_version("1.2.3-experimental")?;
+        let test = normalize_version("1.2.3-test")?;
         let alpha = normalize_version("1.2.3-alpha")?;
         let beta = normalize_version("1.2.3-beta")?;
         let beta2 = normalize_version("1.2.3-beta.2")?;
         let beta10 = normalize_version("1.2.3-beta.10")?;
+        let b2 = normalize_version("1.2.3-b2")?;
+        let milestone = normalize_version("1.2.3-milestone.1")?;
+        let insider = normalize_version("1.2.3-insider")?;
+        let pre = normalize_version("1.2.3-pre")?;
+        let preview = normalize_version("1.2.3-preview")?;
         let rc1 = normalize_version("1.2.3-rc1")?;
         let rc2 = normalize_version("1.2.3-rc.2")?;
         let stable = normalize_version("1.2.3")?;
+        let r1 = normalize_version("1.2.3-r1")?;
+        let p1 = normalize_version("1.2.3-p1")?;
+        let patch1 = normalize_version("1.2.3-patch1")?;
+        let hotfix1 = normalize_version("1.2.3-hotfix1")?;
+        let hotfix2 = normalize_version("1.2.3-hotfix2")?;
         let next = normalize_version("1.2.4-alpha")?;
 
+        assert!(snapshot < nightly);
+        assert!(nightly < dev);
+        assert!(dev < canary);
+        assert!(canary < exp);
+        assert!(exp < test);
+        assert!(test < alpha);
         assert!(alpha < beta);
         assert!(beta < beta2);
+        assert_eq!(beta2, b2);
+        assert!(b2 < stable);
         assert!(beta2 < beta10);
-        assert!(beta10 < rc1);
+        assert!(beta10 < milestone);
+        assert!(milestone < insider);
+        assert!(insider < pre);
+        assert_eq!(pre, preview);
+        assert!(preview < rc1);
         assert!(rc1 < rc2);
         assert!(rc2 < stable);
         assert!(beta < stable);
-        assert!(stable < next);
+        assert!(stable < r1);
+        assert!(r1 < p1);
+        assert_eq!(p1, patch1);
+        assert!(patch1 < hotfix1);
+        assert!(hotfix1 < hotfix2);
+        assert!(hotfix2 < next);
+
         assert_eq!(beta.clean, "1.2.3-beta");
         assert_eq!(rc1.clean, "1.2.3-rc1");
+        assert_eq!(hotfix1.clean, "1.2.3-hotfix1");
         assert_eq!(stable.clean, "1.2.3");
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_prerelease_prefixes_underscores_calver_and_huge_prerelease_numbers(
+    ) -> Result<(), String> {
+        let beta_prefix = normalize_version("beta-1.2.3")?;
+        let stable = normalize_version("1.2.3")?;
+        assert!(beta_prefix < stable);
+        assert_eq!(beta_prefix.clean, "1.2.3-beta");
+
+        let alpha_prefix = normalize_version("alpha-1.2.3")?;
+        assert!(alpha_prefix < beta_prefix);
+
+        let underscore_beta = normalize_version("1.2.3_beta")?;
+        assert!(underscore_beta < stable);
+        assert_eq!(underscore_beta, beta_prefix);
+
+        let unknown_suffix = normalize_version("1.2.3-customtag")?;
+        assert!(unknown_suffix < stable);
+        assert_eq!(unknown_suffix.clean, "1.2.3-customtag");
+
+        let d1 = normalize_version("2026-01-15")?;
+        let d2 = normalize_version("2026-12-31")?;
+        assert!(d1 < d2);
+        assert_eq!(d1.clean, "2026-01-15");
+        assert_eq!(d2.clean, "2026-12-31");
+
+        let n_big = normalize_version("1.2.3-nightly.99999999999999999999")?;
+        let n_small = normalize_version("1.2.3-nightly.1")?;
+        assert!(n_big > n_small);
+        assert_eq!(
+            normalize_version("1.2.3-nightly.001")?,
+            normalize_version("1.2.3-nightly.1")?
+        );
+
+        let win_suffix = normalize_version("1.2.3-win64")?;
+        assert_eq!(win_suffix, stable);
+        assert_eq!(win_suffix.clean, "1.2.3");
+
         Ok(())
     }
 }

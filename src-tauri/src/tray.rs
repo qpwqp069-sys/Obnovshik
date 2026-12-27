@@ -3,8 +3,7 @@ use crate::logger;
 use crate::notifications;
 use crate::settings::{CloseBehavior, SettingsState, TrayCompletionBehavior};
 use crate::ManagedAppMutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -14,200 +13,292 @@ const TRAY_ICON_ID: &str = "obnovshik-main-tray";
 const MENU_OPEN_ID: &str = "tray-open";
 const MENU_QUIT_ID: &str = "tray-quit";
 const EXIT_CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_TOOLTIP_UTF16_UNITS: usize = 127;
+
+/// Структурированный тип фоновой операции для формирования итогового уведомления в трее.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskOutcomeKind {
+    InstallOrUpdate,
+    Uninstall,
+    SelfUpdate,
+}
 
 #[derive(Debug, Default)]
-struct BackgroundBatchState {
-    active: bool,
+struct TrayCoreState {
+    hidden_to_tray: bool,
+    is_exiting: bool,
+    active_backend_ops: usize,
+    op_generation: u64,
+    active_tooltip_gen: Option<u64>,
+    tooltip_seq: u64,
+    batch_active: bool,
     had_tray_work: bool,
     succeeded: usize,
     failed: usize,
     cancelled: usize,
     last_app_name: Option<String>,
-    last_action_label: Option<String>,
+    last_action_kind: Option<TaskOutcomeKind>,
+    last_detail_label: Option<String>,
+    self_update_version: Option<String>,
+    activity_tooltip: Option<String>,
+    last_op_tooltip: Option<String>,
+}
+
+impl TrayCoreState {
+    fn reset_outcomes(&mut self) {
+        self.had_tray_work = false;
+        self.succeeded = 0;
+        self.failed = 0;
+        self.cancelled = 0;
+        self.last_app_name = None;
+        self.last_action_kind = None;
+        self.last_detail_label = None;
+    }
+
+    fn compute_tooltip_text(&self) -> String {
+        match (self.activity_tooltip.as_deref(), self.self_update_version.as_deref()) {
+            (Some(act), _) => format!("Обновщик — {act}"),
+            (None, Some(ver)) => format!("Обновщик — доступно обновление {ver}"),
+            (None, None) => "Обновщик".to_string(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TooltipSlot {
+    icon: Option<TrayIcon>,
+    applied_seq: u64,
 }
 
 /// Управляет иконкой системного трея, состоянием сворачивания, активными задачами и автовыходом.
+/// Всё изменяемое состояние синхронизировано единым `StdMutex<TrayCoreState>`.
 pub struct TrayRuntimeState {
-    tray_icon: Mutex<Option<TrayIcon>>,
-    hidden_to_tray: AtomicBool,
-    is_exiting: AtomicBool,
-    active_backend_ops: AtomicUsize,
-    batch: Mutex<BackgroundBatchState>,
-    self_update_version: Mutex<Option<String>>,
-    activity_tooltip: Mutex<Option<String>>,
+    core: StdMutex<TrayCoreState>,
+    tray_icon: StdMutex<TooltipSlot>,
 }
 
 impl TrayRuntimeState {
     pub fn new() -> Self {
         Self {
-            tray_icon: Mutex::new(None),
-            hidden_to_tray: AtomicBool::new(false),
-            is_exiting: AtomicBool::new(false),
-            active_backend_ops: AtomicUsize::new(0),
-            batch: Mutex::new(BackgroundBatchState::default()),
-            self_update_version: Mutex::new(None),
-            activity_tooltip: Mutex::new(None),
+            core: StdMutex::new(TrayCoreState::default()),
+            tray_icon: StdMutex::new(TooltipSlot::default()),
         }
+    }
+
+    fn lock_core(&self) -> std::sync::MutexGuard<'_, TrayCoreState> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_tray_icon(&self, icon: TrayIcon) {
-        if let Ok(mut guard) = self.tray_icon.lock() {
-            *guard = Some(icon);
-        }
+        let mut slot = self.tray_icon.lock().unwrap_or_else(|e| e.into_inner());
+        slot.icon = Some(icon);
     }
 
     pub fn is_exiting(&self) -> bool {
-        self.is_exiting.load(Ordering::SeqCst)
+        self.lock_core().is_exiting
     }
 
     pub fn mark_exiting(&self) {
-        self.is_exiting.store(true, Ordering::SeqCst);
+        self.lock_core().is_exiting = true;
     }
 
     pub fn is_hidden_to_tray(&self) -> bool {
-        self.hidden_to_tray.load(Ordering::SeqCst)
+        self.lock_core().hidden_to_tray
+    }
+
+    pub fn has_active_backend_ops(&self) -> bool {
+        self.lock_core().active_backend_ops > 0
     }
 
     pub fn has_active_work(&self) -> bool {
-        if self.active_backend_ops.load(Ordering::SeqCst) > 0 {
-            return true;
+        let core = self.lock_core();
+        core.active_backend_ops > 0 || core.batch_active
+    }
+
+    pub fn begin_backend_op(&self) -> u64 {
+        let mut core = self.lock_core();
+        core.active_backend_ops += 1;
+        core.op_generation = core.op_generation.wrapping_add(1);
+        core.op_generation
+    }
+
+    /// Завершает операцию поколения `op_gen`.
+    /// Возвращает `(became_idle, should_refresh_tooltip)`, чтобы устаревший `Drop` не затирал более новую подсказку,
+    /// но проверка завершения фоновых задач в трее всё равно запускалась при простое.
+    pub fn end_backend_op(&self, op_gen: u64) -> (bool, bool) {
+        let mut core = self.lock_core();
+        core.active_backend_ops = core.active_backend_ops.saturating_sub(1);
+        let became_idle = core.active_backend_ops == 0;
+        let mut refresh_tooltip = false;
+
+        if became_idle {
+            // Не затираем подсказку, если её успела обновить более новая операция.
+            if core.active_tooltip_gen.is_none_or(|g| g <= op_gen) {
+                core.last_op_tooltip = core.activity_tooltip.take();
+                core.active_tooltip_gen = None;
+                refresh_tooltip = true;
+            }
+            if !core.hidden_to_tray && !core.batch_active {
+                core.reset_outcomes();
+            }
         }
-        self.batch.lock().map(|b| b.active).unwrap_or(false)
+
+        (became_idle, refresh_tooltip)
     }
 
-    pub fn begin_backend_op(&self) {
-        self.active_backend_ops.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn end_backend_op(&self) -> usize {
-        let prev = self.active_backend_ops.fetch_sub(1, Ordering::SeqCst);
-        prev.saturating_sub(1)
-    }
-
+    /// Начинает пакетную очередь задач, НЕ стирая уже накопленные неотправленные итоги.
     pub fn begin_task_batch(&self) {
-        if let Ok(mut guard) = self.batch.lock() {
-            guard.active = true;
-            guard.succeeded = 0;
-            guard.failed = 0;
-            guard.cancelled = 0;
-            guard.last_app_name = None;
-            guard.last_action_label = None;
-            guard.had_tray_work = self.hidden_to_tray.load(Ordering::SeqCst);
+        let mut core = self.lock_core();
+        core.batch_active = true;
+        if core.hidden_to_tray {
+            core.had_tray_work = true;
         }
     }
 
     pub fn finish_task_batch(&self) {
-        if let Ok(mut guard) = self.batch.lock() {
-            guard.active = false;
+        let mut core = self.lock_core();
+        core.batch_active = false;
+        if !core.hidden_to_tray && core.active_backend_ops == 0 {
+            core.reset_outcomes();
         }
     }
 
     pub fn record_task_outcome(
         &self,
         app_name: &str,
+        kind: TaskOutcomeKind,
         succeeded: bool,
         cancelled: bool,
-        action_summary: Option<String>,
+        detail_label: Option<String>,
     ) {
-        if let Ok(mut guard) = self.batch.lock() {
-            if self.hidden_to_tray.load(Ordering::SeqCst) {
-                guard.had_tray_work = true;
+        let mut core = self.lock_core();
+        if core.hidden_to_tray {
+            core.had_tray_work = true;
+        }
+
+        if cancelled {
+            core.cancelled += 1;
+            if core.succeeded == 0 && core.failed == 0 {
+                core.last_app_name = Some(app_name.to_string());
+                core.last_action_kind = Some(kind);
+                core.last_detail_label = None;
             }
-            if cancelled {
-                guard.cancelled += 1;
-            } else if succeeded {
-                guard.succeeded += 1;
-                guard.last_app_name = Some(app_name.to_string());
-                guard.last_action_label = action_summary;
-            } else {
-                guard.failed += 1;
-                guard.last_app_name = Some(app_name.to_string());
+        } else if succeeded {
+            core.succeeded += 1;
+            core.last_app_name = Some(app_name.to_string());
+            core.last_action_kind = Some(kind);
+            core.last_detail_label = detail_label;
+        } else {
+            core.failed += 1;
+            if core.succeeded == 0 {
+                core.last_app_name = Some(app_name.to_string());
+                core.last_action_kind = Some(kind);
+                core.last_detail_label = None;
+            }
+        }
+    }
+
+    pub fn set_hidden_to_tray(&self, hidden: bool) {
+        let mut core = self.lock_core();
+        core.hidden_to_tray = hidden;
+        if !hidden {
+            core.had_tray_work = false;
+            if !core.batch_active && core.active_backend_ops == 0 {
+                core.reset_outcomes();
             }
         }
     }
 
     pub fn mark_tray_work_in_progress(&self) {
-        if let Ok(mut guard) = self.batch.lock() {
-            guard.had_tray_work = true;
-        }
+        self.lock_core().had_tray_work = true;
     }
 
     pub fn set_self_update_version(&self, version: Option<String>) {
-        if let Ok(mut guard) = self.self_update_version.lock() {
-            *guard = version;
-        }
-        self.refresh_tooltip();
+        let (seq, truncated) = {
+            let mut core = self.lock_core();
+            core.self_update_version = version;
+            core.tooltip_seq = core.tooltip_seq.wrapping_add(1);
+            (
+                core.tooltip_seq,
+                truncate_utf16_tooltip(&core.compute_tooltip_text(), MAX_TOOLTIP_UTF16_UNITS),
+            )
+        };
+        self.apply_tooltip_if_latest(seq, truncated);
     }
 
     pub fn set_activity_tooltip(&self, status: Option<String>) {
-        if let Ok(mut guard) = self.activity_tooltip.lock() {
-            *guard = status;
-        }
-        self.refresh_tooltip();
+        let (seq, truncated) = {
+            let mut core = self.lock_core();
+            core.activity_tooltip = status;
+            if core.activity_tooltip.is_some() {
+                // Привязываем подсказку к поколению самой свежей активной операции,
+                // чтобы её собственный `ActiveOpGuard::drop` корректно очистил подсказку,
+                // а устаревший `Drop` предыдущей операции — нет.
+                core.active_tooltip_gen = Some(core.op_generation);
+            } else {
+                core.active_tooltip_gen = None;
+            }
+            core.tooltip_seq = core.tooltip_seq.wrapping_add(1);
+            (
+                core.tooltip_seq,
+                truncate_utf16_tooltip(&core.compute_tooltip_text(), MAX_TOOLTIP_UTF16_UNITS),
+            )
+        };
+        self.apply_tooltip_if_latest(seq, truncated);
     }
 
     fn refresh_tooltip(&self) {
-        let activity = self
-            .activity_tooltip
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-        let update_ver = self
-            .self_update_version
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-
-        let text = match (activity, update_ver) {
-            (Some(act), _) => format!("Обновщик — {act}"),
-            (None, Some(ver)) => format!("Обновщик — доступно обновление {ver}"),
-            (None, None) => "Обновщик".to_string(),
+        let (seq, truncated) = {
+            let mut core = self.lock_core();
+            core.tooltip_seq = core.tooltip_seq.wrapping_add(1);
+            (
+                core.tooltip_seq,
+                truncate_utf16_tooltip(&core.compute_tooltip_text(), MAX_TOOLTIP_UTF16_UNITS),
+            )
         };
+        self.apply_tooltip_if_latest(seq, truncated);
+    }
 
-        // Ограничиваем длину подсказки по лимиту Win32 NOTIFYICONDATAW.szTip (128 символов).
-        let truncated: String = text.chars().take(120).collect();
-
-        if let Ok(guard) = self.tray_icon.lock() {
-            if let Some(icon) = guard.as_ref() {
-                let _ = icon.set_tooltip(Some(truncated));
-            }
+    fn apply_tooltip_if_latest(&self, seq: u64, truncated: String) {
+        let mut slot = self.tray_icon.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= slot.applied_seq {
+            return;
+        }
+        slot.applied_seq = seq;
+        if let Some(icon) = slot.icon.as_ref() {
+            let _ = icon.set_tooltip(Some(truncated));
         }
     }
 
     pub fn cleanup_tray_icon(&self) {
-        if let Ok(mut guard) = self.tray_icon.lock() {
-            if let Some(icon) = guard.take() {
-                let _ = icon.set_visible(false);
-                drop(icon);
-            }
+        let mut slot = self.tray_icon.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(icon) = slot.icon.take() {
+            let _ = icon.set_visible(false);
+            drop(icon);
         }
     }
 
     fn take_completion_notification(&self) -> Option<String> {
-        if !self.hidden_to_tray.load(Ordering::SeqCst) {
-            return None;
-        }
-        if self.has_active_work() {
+        let mut core = self.lock_core();
+        if core.is_exiting
+            || !core.hidden_to_tray
+            || core.active_backend_ops > 0
+            || core.batch_active
+            || !core.had_tray_work
+        {
             return None;
         }
 
-        let mut guard = self.batch.lock().ok()?;
-        if !guard.had_tray_work {
-            return None;
-        }
-
-        let succeeded = guard.succeeded;
-        let failed = guard.failed;
-        let cancelled = guard.cancelled;
-        let single_label = guard
-            .last_action_label
+        let succeeded = core.succeeded;
+        let failed = core.failed;
+        let cancelled = core.cancelled;
+        let last_kind = core.last_action_kind;
+        let single_label = core
+            .last_detail_label
             .take()
-            .or_else(|| guard.last_app_name.take());
+            .or_else(|| core.last_app_name.take());
 
-        guard.had_tray_work = false;
-        guard.succeeded = 0;
-        guard.failed = 0;
-        guard.cancelled = 0;
+        core.reset_outcomes();
 
         if succeeded == 0 && failed == 0 && cancelled == 0 {
             return None;
@@ -217,25 +308,60 @@ impl TrayRuntimeState {
             succeeded,
             failed,
             cancelled,
+            last_kind,
             single_label.as_deref(),
         ))
     }
+}
+
+/// Обрезает текст подсказки по лимиту UTF-16 code units (Win32 `NOTIFYICONDATAW.szTip` = 128 с NUL),
+/// не разрывая суррогатные пары.
+pub(crate) fn truncate_utf16_tooltip(text: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let ch_units = ch.len_utf16();
+        if units + ch_units > max_units {
+            break;
+        }
+        out.push(ch);
+        units += ch_units;
+    }
+    out
 }
 
 pub(crate) fn format_completion_summary(
     succeeded: usize,
     failed: usize,
     cancelled: usize,
+    last_kind: Option<TaskOutcomeKind>,
     single_label: Option<&str>,
 ) -> String {
     if succeeded == 1 && failed == 0 && cancelled == 0 {
-        return match single_label {
-            Some(label) if label.starts_with("удаление ") => {
-                let app_name = label.trim_start_matches("удаление ").trim();
-                format!("Удаление завершено: {app_name}")
+        return match (last_kind, single_label) {
+            (Some(TaskOutcomeKind::Uninstall), Some(label)) => {
+                format!("Удаление завершено: {label}")
             }
-            Some(label) => format!("Обновление завершено: {label}"),
-            None => "Операция с программой завершена".to_string(),
+            (Some(TaskOutcomeKind::Uninstall), None) => "Удаление программы завершено".to_string(),
+            (Some(TaskOutcomeKind::SelfUpdate), Some(label)) => {
+                format!("Самообновление завершено: {label}")
+            }
+            (Some(TaskOutcomeKind::SelfUpdate), None) => "Обновщик обновлён".to_string(),
+            (_, Some(label)) => format!("Обновление завершено: {label}"),
+            (_, None) => "Операция с программой завершена".to_string(),
+        };
+    }
+
+    if succeeded == 0 && failed == 1 && cancelled == 0 {
+        return match (last_kind, single_label) {
+            (Some(TaskOutcomeKind::Uninstall), Some(name)) => {
+                format!("Не удалось удалить {name}")
+            }
+            (Some(TaskOutcomeKind::SelfUpdate), Some(name)) => {
+                format!("Не удалось обновить {name}")
+            }
+            (_, Some(name)) => format!("Ошибка при операции с {name}"),
+            (_, None) => "Не удалось завершить задачу в фоне (ошибок: 1)".to_string(),
         };
     }
 
@@ -276,15 +402,17 @@ pub(crate) fn format_completion_summary(
 pub struct ActiveOpGuard<'a> {
     app_handle: &'a AppHandle,
     tray_state: &'a TrayRuntimeState,
+    op_gen: u64,
     auto_finish: bool,
 }
 
 impl<'a> ActiveOpGuard<'a> {
     pub fn start(app_handle: &'a AppHandle, tray_state: &'a TrayRuntimeState) -> Self {
-        tray_state.begin_backend_op();
+        let op_gen = tray_state.begin_backend_op();
         Self {
             app_handle,
             tray_state,
+            op_gen,
             auto_finish: true,
         }
     }
@@ -297,15 +425,15 @@ impl<'a> ActiveOpGuard<'a> {
 
 impl Drop for ActiveOpGuard<'_> {
     fn drop(&mut self) {
-        let remaining = self.tray_state.end_backend_op();
-        if remaining == 0 {
-            self.tray_state.set_activity_tooltip(None);
-            if self.auto_finish {
-                let app_handle = self.app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    maybe_handle_tray_completion(&app_handle).await;
-                });
-            }
+        let (became_idle, refresh_tooltip) = self.tray_state.end_backend_op(self.op_gen);
+        if refresh_tooltip {
+            self.tray_state.refresh_tooltip();
+        }
+        if became_idle && self.auto_finish {
+            let app_handle = self.app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                maybe_handle_tray_completion(&app_handle).await;
+            });
         }
     }
 }
@@ -403,8 +531,7 @@ pub fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
 pub fn hide_main_window_to_tray(app_handle: &AppHandle) {
     app_handle
         .state::<TrayRuntimeState>()
-        .hidden_to_tray
-        .store(true, Ordering::SeqCst);
+        .set_hidden_to_tray(true);
 
     if let Some(window) = app_handle.get_webview_window("main") {
         let _ = window.hide();
@@ -412,11 +539,9 @@ pub fn hide_main_window_to_tray(app_handle: &AppHandle) {
 }
 
 pub fn restore_main_window(app_handle: &AppHandle) {
-    let tray_state = app_handle.state::<TrayRuntimeState>();
-    tray_state.hidden_to_tray.store(false, Ordering::SeqCst);
-    if let Ok(mut guard) = tray_state.batch.lock() {
-        guard.had_tray_work = false;
-    }
+    app_handle
+        .state::<TrayRuntimeState>()
+        .set_hidden_to_tray(false);
 
     if let Some(window) = app_handle.get_webview_window("main") {
         let _ = window.unminimize();
@@ -430,9 +555,6 @@ pub fn restore_main_window(app_handle: &AppHandle) {
 pub async fn maybe_handle_tray_completion(app_handle: &AppHandle) {
     let summary = {
         let tray_state = app_handle.state::<TrayRuntimeState>();
-        if tray_state.is_exiting() {
-            return;
-        }
         tray_state.take_completion_notification()
     };
 
@@ -458,9 +580,13 @@ pub async fn maybe_handle_tray_completion(app_handle: &AppHandle) {
             })
             .await;
 
-            // Повторно проверяем, не открыл ли пользователь окно обратно, пока уходило уведомление.
+            // Повторно проверяем состояние после отправки уведомления, чтобы не выйти во время
+            // уже начатого выхода, новой задачи или возвращённого пользователем окна.
             let tray_state = app_handle.state::<TrayRuntimeState>();
-            if !tray_state.is_hidden_to_tray() || tray_state.has_active_work() {
+            if tray_state.is_exiting()
+                || !tray_state.is_hidden_to_tray()
+                || tray_state.has_active_work()
+            {
                 return;
             }
 
@@ -469,13 +595,58 @@ pub async fn maybe_handle_tray_completion(app_handle: &AppHandle) {
     }
 }
 
-/// Обрабатывает нажатие «Выйти» в меню трея: отменяет активные загрузки, ждёт очистки `.part`/временных файлов и завершает приложение.
+#[cfg(windows)]
+fn confirm_force_exit_during_active_op() -> bool {
+    use std::ptr;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
+
+    let text: Vec<u16> = "Сейчас выполняется установка или удаление программы.\nПринудительный выход может оставить временные файлы или осиротевший установщик.\n\nВыйти всё равно?\0"
+        .encode_utf16()
+        .collect();
+    let caption: Vec<u16> = "Обновщик\0".encode_utf16().collect();
+
+    // SAFETY: обе строки завершаются нулём и валидны на время вызова `MessageBoxW`.
+    let choice = unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    choice == IDYES
+}
+
+#[cfg(not(windows))]
+fn confirm_force_exit_during_active_op() -> bool {
+    true
+}
+
+/// Обрабатывает нажатие «Выйти» в меню трея: сначала отменяет активные загрузки,
+/// а если всё ещё выполняется установка/удаление — спрашивает подтверждение у пользователя.
 pub async fn quit_from_tray(app_handle: &AppHandle) {
     logger::log_line("Пользователь выбрал «Выйти» в системном трее");
-    let tray_state = app_handle.state::<TrayRuntimeState>();
-    tray_state.mark_exiting();
-
     let cancel_registry = app_handle.state::<DownloadCancelRegistry>();
+    cancel_registry
+        .cancel_all_and_wait(EXIT_CANCEL_WAIT_TIMEOUT)
+        .await;
+
+    let tray_state = app_handle.state::<TrayRuntimeState>();
+    if tray_state.has_active_backend_ops() {
+        let should_exit = tokio::task::spawn_blocking(confirm_force_exit_during_active_op)
+            .await
+            .unwrap_or(false);
+        if !should_exit {
+            logger::log_line(
+                "Выход из трея отменён пользователем — выполняется активная установка или удаление",
+            );
+            return;
+        }
+    }
+
+    tray_state.mark_exiting();
     cancel_registry
         .shutdown_and_cancel_all(EXIT_CANCEL_WAIT_TIMEOUT)
         .await;
@@ -511,28 +682,136 @@ mod tests {
     #[test]
     fn formats_tray_completion_summaries_accurately() {
         assert_eq!(
-            format_completion_summary(1, 0, 0, Some("7-Zip 26.06")),
+            format_completion_summary(1, 0, 0, Some(TaskOutcomeKind::InstallOrUpdate), Some("7-Zip 26.06")),
             "Обновление завершено: 7-Zip 26.06"
         );
         assert_eq!(
-            format_completion_summary(1, 0, 0, Some("удаление 7-Zip")),
+            format_completion_summary(1, 0, 0, Some(TaskOutcomeKind::Uninstall), Some("7-Zip")),
             "Удаление завершено: 7-Zip"
         );
         assert_eq!(
-            format_completion_summary(2, 0, 1, None),
+            format_completion_summary(1, 0, 0, Some(TaskOutcomeKind::SelfUpdate), Some("Обновщик v1.5.1")),
+            "Самообновление завершено: Обновщик v1.5.1"
+        );
+        assert_eq!(
+            format_completion_summary(0, 1, 0, Some(TaskOutcomeKind::InstallOrUpdate), Some("VLC")),
+            "Ошибка при операции с VLC"
+        );
+        assert_eq!(
+            format_completion_summary(0, 1, 0, Some(TaskOutcomeKind::Uninstall), Some("qBittorrent")),
+            "Не удалось удалить qBittorrent"
+        );
+        assert_eq!(
+            format_completion_summary(2, 0, 1, None, None),
             "Фоновые задачи завершены: успешно 2, отменено 1"
         );
         assert_eq!(
-            format_completion_summary(2, 1, 1, None),
+            format_completion_summary(2, 1, 1, None, None),
             "Фоновые задачи завершены: успешно 2, ошибок 1, отменено 1"
         );
         assert_eq!(
-            format_completion_summary(0, 1, 1, None),
+            format_completion_summary(0, 1, 1, None, None),
             "Фоновые задачи завершены: ошибок 1, отменено 1"
         );
         assert_eq!(
-            format_completion_summary(0, 0, 1, None),
+            format_completion_summary(0, 0, 1, None, None),
             "Скачивание в фоне отменено"
+        );
+    }
+
+    #[test]
+    fn truncates_tooltip_by_utf16_units_without_splitting_surrogate_pairs() {
+        let with_emoji = format!("{}🚀{}", "a".repeat(126), "b".repeat(5));
+        let truncated = truncate_utf16_tooltip(&with_emoji, MAX_TOOLTIP_UTF16_UNITS);
+        // 126 ASCII + 🚀 (2 UTF-16 units) = 128 > 127, поэтому эмодзи целиком не добавляется.
+        assert_eq!(truncated.encode_utf16().count(), 126);
+        assert!(!truncated.contains('🚀'));
+
+        let exact_fit = format!("{}🚀", "a".repeat(125));
+        let kept = truncate_utf16_tooltip(&exact_fit, MAX_TOOLTIP_UTF16_UNITS);
+        assert_eq!(kept.encode_utf16().count(), 127);
+        assert!(kept.ends_with('🚀'));
+
+        let cyrillic = "Обновщик — обновление ".repeat(10);
+        let cyr_trunc = truncate_utf16_tooltip(&cyrillic, MAX_TOOLTIP_UTF16_UNITS);
+        assert!(cyr_trunc.encode_utf16().count() <= MAX_TOOLTIP_UTF16_UNITS);
+    }
+
+    #[test]
+    fn begin_task_batch_preserves_unsent_single_outcome_and_single_error_keeps_name() {
+        let state = TrayRuntimeState::new();
+        state.set_hidden_to_tray(true);
+
+        state.record_task_outcome(
+            "7-Zip",
+            TaskOutcomeKind::InstallOrUpdate,
+            true,
+            false,
+            Some("7-Zip 26.06".to_string()),
+        );
+        state.begin_task_batch();
+        assert!(state.take_completion_notification().is_none());
+        state.record_task_outcome(
+            "Git",
+            TaskOutcomeKind::InstallOrUpdate,
+            true,
+            false,
+            Some("Git 2.48".to_string()),
+        );
+        state.finish_task_batch();
+
+        let summary = state
+            .take_completion_notification()
+            .expect("combined batch summary");
+        assert_eq!(
+            summary,
+            "Обновление завершено: успешно обработано программ — 2"
+        );
+
+        state.record_task_outcome(
+            "OBS Studio",
+            TaskOutcomeKind::InstallOrUpdate,
+            false,
+            false,
+            None,
+        );
+        let err_summary = state
+            .take_completion_notification()
+            .expect("single error summary");
+        assert_eq!(err_summary, "Ошибка при операции с OBS Studio");
+    }
+
+    #[test]
+    fn old_op_drop_does_not_clobber_newer_activity_tooltip_or_race_toctou() {
+        let state = TrayRuntimeState::new();
+        state.set_hidden_to_tray(true);
+
+        let gen1 = state.begin_backend_op();
+        state.set_activity_tooltip(Some("обновление 7-Zip".to_string()));
+        let gen2 = state.begin_backend_op();
+        state.set_activity_tooltip(Some("обновление Git".to_string()));
+
+        // Завершение первой операции при ещё активной второй не должно сбрасывать tooltip.
+        assert_eq!(state.end_backend_op(gen1), (false, false));
+        assert_eq!(
+            state.lock_core().activity_tooltip.as_deref(),
+            Some("обновление Git")
+        );
+        assert!(state.take_completion_notification().is_none());
+
+        // Завершение последней операции очищает её собственную подсказку и сигнализирует простой.
+        assert_eq!(state.end_backend_op(gen2), (true, true));
+        assert!(state.lock_core().activity_tooltip.is_none());
+
+        // Если после завершения старой операции уже стартовала новая (gen3) и выставила tooltip,
+        // устаревший `end_backend_op(gen1)` не должен затирать более свежую подсказку,
+        // но флаг became_idle остаётся корректным.
+        let _gen3 = state.begin_backend_op();
+        state.set_activity_tooltip(Some("новая задача".to_string()));
+        assert_eq!(state.end_backend_op(gen1), (true, false));
+        assert_eq!(
+            state.lock_core().activity_tooltip.as_deref(),
+            Some("новая задача")
         );
     }
 }

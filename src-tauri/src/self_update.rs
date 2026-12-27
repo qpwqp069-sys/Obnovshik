@@ -1,21 +1,23 @@
 use crate::config::matches_asset_mask;
 use crate::github::{
-    await_cancellable, download_to_path_streaming_callback, is_official_github_url,
-    send_get_checked_raw, AssetFetchError, DownloadCancelRegistry, FetchHttpError,
-    RedirectPolicy, SELF_UPDATE_CANCEL_KEY,
+    await_cancellable, download_to_path_streaming_callback, encode_url_path_segment,
+    is_official_github_url, read_text_limited, send_get_checked_raw, AssetFetchError,
+    DownloadCancelRegistry, FetchHttpError, RedirectPolicy, MAX_TEXT_RESPONSE_BYTES,
+    SELF_UPDATE_CANCEL_KEY,
 };
 use crate::logger;
+use crate::sources::{parse_sha256_for_file, strip_html_comments};
 use crate::tray::{self, ActiveOpGuard, TrayRuntimeState};
 use crate::version::normalize_version;
 use crate::ManagedAppMutex;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex as StdMutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
 
@@ -24,6 +26,9 @@ const SELF_LATEST_API_URL: &str = "https://api.github.com/repos/qpwqp069-sys/Obn
 const SELF_SETUP_MASK: &str = "*Setup*.exe";
 const MIN_VALID_SETUP_EXE_BYTES: u64 = 64 * 1024;
 const SELF_API_TIMEOUT: Duration = Duration::from_secs(20);
+const SELF_UPDATE_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_SHA256_SIDECAR_BYTES: usize = 64 * 1024;
+static SELF_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// События прогресса самообновления Обновщика.
 #[derive(Debug, Clone, Serialize)]
@@ -71,13 +76,26 @@ struct SelfUpdateAsset {
     name: String,
     url: String,
     sha256: Option<String>,
+    sha256_url: Option<String>,
 }
 
-/// Кэш последнего проверенного релиза самообновления, чтобы `start_self_update`
+#[derive(Debug, Clone)]
+struct CachedSelfRelease {
+    release: ParsedSelfRelease,
+    cached_at: Instant,
+}
+
+/// Кэш последнего проверенного релиза самообновления (с TTL), чтобы `start_self_update`
 /// не делал повторный запрос к `api.github.com/repos/.../releases/latest`.
-#[derive(Default)]
 pub struct SelfUpdateCache {
-    latest: StdMutex<Option<ParsedSelfRelease>>,
+    latest: StdMutex<Option<CachedSelfRelease>>,
+    ttl: Duration,
+}
+
+impl Default for SelfUpdateCache {
+    fn default() -> Self {
+        Self::with_ttl(SELF_UPDATE_CACHE_TTL)
+    }
 }
 
 impl SelfUpdateCache {
@@ -85,14 +103,39 @@ impl SelfUpdateCache {
         Self::default()
     }
 
-    fn store(&self, parsed: ParsedSelfRelease) {
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = Some(parsed);
+    fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            latest: StdMutex::new(None),
+            ttl,
         }
     }
 
+    fn store(&self, parsed: ParsedSelfRelease) {
+        if parsed.asset.is_none() {
+            self.invalidate();
+            return;
+        }
+        let mut guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedSelfRelease {
+            release: parsed,
+            cached_at: Instant::now(),
+        });
+    }
+
     fn get(&self) -> Option<ParsedSelfRelease> {
-        self.latest.lock().ok().and_then(|guard| guard.clone())
+        let mut guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.as_ref() {
+            if entry.cached_at.elapsed() <= self.ttl && entry.release.asset.is_some() {
+                return Some(entry.release.clone());
+            }
+            *guard = None;
+        }
+        None
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
     }
 }
 
@@ -134,9 +177,13 @@ pub async fn check_self_update_status(
     let raw_json = fetch_latest_release_api_json(download_client).await?;
     let parsed = parse_self_release_json(&raw_json, current_ver)?;
 
-    self_cache.store(parsed.clone());
-
     let has_update = is_version_newer(&parsed.clean_version, current_ver)?;
+    if has_update && parsed.asset.is_some() {
+        self_cache.store(parsed.clone());
+    } else {
+        self_cache.invalidate();
+    }
+
     if let Some(tray_state) = app_handle.try_state::<TrayRuntimeState>() {
         tray_state.set_self_update_version(has_update.then(|| parsed.clean_version.clone()));
     }
@@ -168,7 +215,12 @@ where
     }
     let raw_json = fetch_json().await?;
     let parsed = parse_self_release_json(&raw_json, current_version)?;
-    self_cache.store(parsed.clone());
+    let has_update = is_version_newer(&parsed.clean_version, current_version)?;
+    if has_update && parsed.asset.is_some() {
+        self_cache.store(parsed.clone());
+    } else {
+        self_cache.invalidate();
+    }
     Ok((parsed, false))
 }
 
@@ -238,12 +290,14 @@ pub async fn download_and_launch_self_update(
     };
 
     if !has_update {
+        self_cache.invalidate();
         let msg = format!("У вас уже актуальная версия (v{current_ver})");
         emit_self_failed(app_handle, msg.clone());
         return Err(msg);
     }
 
     let Some(asset) = parsed.asset else {
+        self_cache.invalidate();
         let msg = format!(
             "В релизе {} отсутствует файл установщика по маске \"{SELF_SETUP_MASK}\". Откройте страницу релиза вручную.",
             parsed.tag_name
@@ -252,19 +306,51 @@ pub async fn download_and_launch_self_update(
         return Err(msg);
     };
 
+    let expected_sha256 = match asset.sha256 {
+        Some(hash) => Some(hash),
+        None => match asset.sha256_url.as_deref() {
+            Some(sha_url) => {
+                match await_cancellable(
+                    Some(&mut cancel_reg.rx),
+                    fetch_sidecar_sha256(download_client, sha_url, &asset.name),
+                )
+                .await
+                {
+                    Ok(Ok(hash)) => Some(hash),
+                    Ok(Err(err)) => {
+                        self_cache.invalidate();
+                        emit_self_failed(app_handle, err.clone());
+                        return Err(err);
+                    }
+                    Err(()) => {
+                        emit_self_cancelled(app_handle);
+                        return Ok(false);
+                    }
+                }
+            }
+            None => None,
+        },
+    };
+
     let temp_path = build_self_update_temp_path(&asset.name);
     let target_ver = parsed.clean_version.clone();
     let app_handle_for_progress = app_handle.clone();
+    let last_downloaded = Arc::new(AtomicU64::new(0));
+    let last_total = Arc::new(AtomicU64::new(0));
+    let last_downloaded_cb = Arc::clone(&last_downloaded);
+    let last_total_cb = Arc::clone(&last_total);
 
     let mut temp_guard = match download_to_path_streaming_callback(
         download_client,
         &asset.url,
         &RedirectPolicy::GithubOnly,
         temp_path,
-        asset.sha256.as_deref(),
+        expected_sha256.as_deref(),
         false,
         Some(&mut cancel_reg.rx),
         move |downloaded_bytes, total_bytes, percent| {
+            last_downloaded_cb.store(downloaded_bytes, Ordering::Relaxed);
+            last_total_cb.store(total_bytes.unwrap_or(0), Ordering::Relaxed);
             let pct_label = percent
                 .map(|p| format!(" ({}%)", p.round() as u64))
                 .unwrap_or_default();
@@ -292,6 +378,7 @@ pub async fn download_and_launch_self_update(
             return Ok(false);
         }
         Err(err) => {
+            self_cache.invalidate();
             let msg = err.into_message();
             emit_self_failed(app_handle, msg.clone());
             return Err(msg);
@@ -300,17 +387,28 @@ pub async fn download_and_launch_self_update(
 
     drop(cancel_reg);
 
-    if let Err(err) = validate_setup_executable(&temp_guard.path) {
+    let validate_path = temp_guard.path.clone();
+    let validate_res = tokio::task::spawn_blocking(move || validate_setup_executable(&validate_path))
+        .await
+        .map_err(|err| format!("Сбой проверки файла установщика: {err}"))
+        .and_then(|res| res);
+    if let Err(err) = validate_res {
+        self_cache.invalidate();
         emit_self_failed(app_handle, err.clone());
         return Err(err);
     }
 
+    let final_downloaded = last_downloaded.load(Ordering::Relaxed);
+    let final_total = match last_total.load(Ordering::Relaxed) {
+        0 => Some(final_downloaded).filter(|&v| v > 0),
+        v => Some(v),
+    };
     emit_self_progress(
         app_handle,
         SelfUpdateProgressEvent {
             stage: SelfUpdateStage::Launching,
-            downloaded_bytes: 0,
-            total_bytes: None,
+            downloaded_bytes: final_downloaded,
+            total_bytes: final_total,
             percent: Some(100.0),
             message: Some(format!("Запуск установщика v{}…", parsed.clean_version)),
         },
@@ -322,7 +420,13 @@ pub async fn download_and_launch_self_update(
         mutex_state.release();
     }
 
-    match spawn_interactive_setup(&temp_guard.path) {
+    let spawn_path = temp_guard.path.clone();
+    let spawn_res = tokio::task::spawn_blocking(move || spawn_interactive_setup(&spawn_path))
+        .await
+        .map_err(|err| format!("Сбой запуска установщика обновления: {err}"))
+        .and_then(|res| res);
+
+    match spawn_res {
         Ok(()) => {
             temp_guard.disarm();
             op_guard.suppress_completion_check();
@@ -335,12 +439,52 @@ pub async fn download_and_launch_self_update(
         }
         Err(err) => {
             if let Some(ref mutex_state) = app_mutex {
-                mutex_state.reacquire();
+                if !mutex_state.reacquire() {
+                    logger::log_line(
+                        "Не удалось повторно захватить ObnovshikAppMutex после ошибки запуска установщика (возможно, запущен другой экземпляр)",
+                    );
+                }
             }
             emit_self_failed(app_handle, err.clone());
             Err(err)
         }
     }
+}
+
+async fn fetch_sidecar_sha256(
+    client: &Client,
+    sha_url: &str,
+    asset_name: &str,
+) -> Result<String, String> {
+    let ctx = format!("при получении контрольной суммы SHA-256 для {asset_name}");
+    let response = send_get_checked_raw(
+        client,
+        sha_url,
+        &RedirectPolicy::GithubOnly,
+        &ctx,
+        false,
+        Some(SELF_API_TIMEOUT),
+        &[],
+        true,
+    )
+    .await
+    .map_err(|err| match err {
+        FetchHttpError::HttpStatus { status, .. } => {
+            format!("GitHub вернул ошибку HTTP {status} {ctx}")
+        }
+        FetchHttpError::Other(msg) => msg,
+    })?;
+
+    let body = read_text_limited(
+        response,
+        MAX_SHA256_SIDECAR_BYTES,
+        SELF_API_TIMEOUT,
+        &ctx,
+        false,
+    )
+    .await?;
+
+    parse_sha256_for_file(&body, None, Some(asset_name), "Обновщик")
 }
 
 async fn fetch_latest_release_api_json(client: &Client) -> Result<String, String> {
@@ -357,6 +501,7 @@ async fn fetch_latest_release_api_json(client: &Client) -> Result<String, String
         false,
         Some(SELF_API_TIMEOUT),
         &api_headers,
+        false,
     )
     .await
     .map_err(|err| match err {
@@ -373,10 +518,14 @@ async fn fetch_latest_release_api_json(client: &Client) -> Result<String, String
         FetchHttpError::Other(msg) => msg,
     })?;
 
-    tokio::time::timeout(SELF_API_TIMEOUT, response.text())
-        .await
-        .map_err(|_| "Превышено время чтения ответа GitHub".to_string())?
-        .map_err(|err| format!("Ошибка чтения ответа GitHub: {err}"))
+    read_text_limited(
+        response,
+        MAX_TEXT_RESPONSE_BYTES,
+        SELF_API_TIMEOUT,
+        "при проверке обновления Обновщика",
+        false,
+    )
+    .await
 }
 
 fn parse_self_release_json(raw_json: &str, current_version: &str) -> Result<ParsedSelfRelease, String> {
@@ -414,7 +563,12 @@ fn parse_self_release_json(raw_json: &str, current_version: &str) -> Result<Pars
                 .filter(|parsed| is_official_github_url(parsed, false))
                 .map(|parsed| parsed.to_string())
         })
-        .unwrap_or_else(|| format!("https://github.com/{SELF_REPO}/releases/tag/{tag_name}"));
+        .unwrap_or_else(|| {
+            format!(
+                "https://github.com/{SELF_REPO}/releases/tag/{}",
+                encode_url_path_segment(&tag_name)
+            )
+        });
 
     let raw_body = value
         .get("body")
@@ -485,10 +639,29 @@ fn pick_setup_asset_from_release(release_json: &Value) -> Option<SelfUpdateAsset
             .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
             .map(ToString::to_string);
 
+        let sha256_url = if sha256.is_none() {
+            let expected_sidecar = format!("{name}.sha256");
+            assets.iter().find_map(|candidate| {
+                let c_name = candidate.get("name").and_then(|v| v.as_str()).map(str::trim)?;
+                if !c_name.eq_ignore_ascii_case(&expected_sidecar) {
+                    return None;
+                }
+                let c_url = candidate
+                    .get("browser_download_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)?;
+                let parsed = Url::parse(c_url).ok()?;
+                is_official_github_url(&parsed, false).then(|| parsed.to_string())
+            })
+        } else {
+            None
+        };
+
         return Some(SelfUpdateAsset {
             name: name.to_string(),
             url: parsed_url.to_string(),
             sha256,
+            sha256_url,
         });
     }
 
@@ -497,14 +670,38 @@ fn pick_setup_asset_from_release(release_json: &Value) -> Option<SelfUpdateAsset
 
 fn parse_markdown_heading_text(line: &str) -> Option<&str> {
     let trimmed = line.trim();
-    if !trimmed.starts_with('#') {
+    let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if hash_count == 0 || hash_count > 6 {
         return None;
     }
-    let after_hashes = trimmed.trim_start_matches('#');
-    if after_hashes.is_empty() || !after_hashes.starts_with(char::is_whitespace) {
+    let after_hashes = &trimmed[hash_count..];
+    if !after_hashes.starts_with(|c: char| c.is_whitespace()) {
         return None;
     }
-    Some(after_hashes.trim().trim_end_matches('#').trim())
+    let content = after_hashes.trim();
+    let stripped = content.trim_end_matches('#');
+    if stripped.len() < content.len()
+        && (stripped.is_empty() || stripped.ends_with(|c: char| c.is_whitespace()))
+    {
+        Some(stripped.trim_end())
+    } else {
+        Some(content)
+    }
+}
+
+fn detect_note_fence_marker(trimmed_start: &str) -> Option<(char, usize)> {
+    let first = trimmed_start.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed_start.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    if first == '`' && trimmed_start[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
 }
 
 fn is_install_footer_heading(heading_text: &str) -> bool {
@@ -516,6 +713,15 @@ fn is_install_footer_heading(heading_text: &str) -> bool {
         normalized.as_str(),
         "установка" | "installation" | "install" | "скачивание и установка"
     )
+}
+
+fn is_numeric_version_label(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('.')
+        && !raw.ends_with('.')
+        && !raw.contains("..")
+        && raw.chars().any(|c| c.is_ascii_digit())
+        && raw.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
 fn is_redundant_release_title_heading(heading_text: &str, target_version: &str) -> bool {
@@ -536,12 +742,19 @@ fn is_redundant_release_title_heading(heading_text: &str, target_version: &str) 
             return true;
         }
         if let Some(rest) = lower.strip_prefix(brand) {
+            let has_separator = rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, '—' | '-' | '–' | ':'));
+            if !has_separator {
+                continue;
+            }
             let trimmed_rest = rest
                 .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '—' | '-' | '–' | ':'));
             let without_v = trimmed_rest.strip_prefix('v').unwrap_or(trimmed_rest);
             if without_v.is_empty()
                 || (!target_lower.is_empty() && without_v == target_lower)
-                || (without_v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+                || is_numeric_version_label(without_v)
             {
                 return true;
             }
@@ -558,45 +771,78 @@ fn is_redundant_release_title_heading(heading_text: &str, target_version: &str) 
     false
 }
 
-/// Убирает повторяющуюся шапку с названием/версией и служебную секцию «Установка» в самом конце релиза,
-/// не затрагивая обычные заголовки чейнджлога (например, «### Исправлено в 1.5.0» или «### Установка портативных программ»).
+/// Убирает HTML-комментарии, повторяющуюся шапку с названием/версией и служебную секцию «Установка»
+/// в самом конце релиза, игнорируя заголовки внутри fenced-блоков кода (` ``` ` / `~~~`).
 pub fn clean_self_update_notes(raw_body: &str, target_version: &str, _current_version: &str) -> String {
-    let normalized = raw_body.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = normalized.lines().collect();
+    let normalized = raw_body.replace("\r\n", "\n").replace('\r', "\n");
+    let stripped = strip_html_comments(&normalized);
+    let mut lines: Vec<&str> = stripped.lines().collect();
+
+    // Помечаем строки-заголовки только вне fenced-блоков кода.
+    let mut headings: Vec<Option<&str>> = Vec::with_capacity(lines.len());
+    let mut in_fence: Option<(char, usize)> = None;
+    for line in &lines {
+        let trimmed_start = line.trim_start();
+        if let Some((f_char, f_len)) = in_fence {
+            headings.push(None);
+            let count = trimmed_start.chars().take_while(|&c| c == f_char).count();
+            if count >= f_len
+                && trimmed_start
+                    .trim_start_matches(f_char)
+                    .trim()
+                    .is_empty()
+            {
+                in_fence = None;
+            }
+            continue;
+        }
+        if let Some((f_char, f_len)) = detect_note_fence_marker(trimmed_start) {
+            in_fence = Some((f_char, f_len));
+            headings.push(None);
+            continue;
+        }
+        headings.push(parse_markdown_heading_text(line));
+    }
 
     // Обрезаем только последнюю секцию установки, если после неё нет других заголовков.
-    if let Some((last_heading_idx, heading_text)) = lines
+    if let Some((last_heading_idx, heading_text)) = headings
         .iter()
         .enumerate()
         .rev()
-        .find_map(|(idx, line)| parse_markdown_heading_text(line).map(|text| (idx, text)))
+        .find_map(|(idx, h)| h.map(|text| (idx, text)))
     {
         if is_install_footer_heading(heading_text) {
             lines.truncate(last_heading_idx);
+            headings.truncate(last_heading_idx);
         }
     }
 
     // Пропускаем пустые строки и явно служебную шапку вида `## Обновщик v1.4.2` + `### Что нового`.
-    while let Some(first) = lines.first().copied() {
-        let trimmed = first.trim();
+    let mut start_idx = 0usize;
+    while start_idx < lines.len() {
+        let trimmed = lines[start_idx].trim();
         if trimmed.is_empty() {
-            lines.remove(0);
+            start_idx += 1;
             continue;
         }
-        if let Some(heading_text) = parse_markdown_heading_text(trimmed) {
+        if let Some(heading_text) = headings.get(start_idx).copied().flatten() {
             if is_redundant_release_title_heading(heading_text, target_version) {
-                lines.remove(0);
+                start_idx += 1;
                 continue;
             }
         }
         break;
     }
 
-    while lines.last().is_some_and(|line| line.trim().is_empty()) {
-        lines.pop();
+    let mut trimmed_lines = &lines[start_idx..];
+    while trimmed_lines
+        .last()
+        .is_some_and(|line| line.trim().is_empty())
+    {
+        trimmed_lines = &trimmed_lines[..trimmed_lines.len() - 1];
     }
 
-    lines.join("\n")
+    trimmed_lines.join("\n")
 }
 
 fn build_self_update_temp_path(filename: &str) -> PathBuf {
@@ -614,8 +860,9 @@ fn build_self_update_temp_path(filename: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    let seq = SELF_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "obnovshik-self-update-{}-{nonce}-{clean_name}",
+        "obnovshik-self-update-{}-{nonce}-{seq}-{clean_name}",
         std::process::id()
     ))
 }
@@ -632,28 +879,98 @@ fn validate_setup_executable(path: &std::path::Path) -> Result<(), String> {
 
     let mut file = std::fs::File::open(path)
         .map_err(|err| format!("Не удалось открыть скачанный установщик: {err}"))?;
-    let mut magic = [0u8; 2];
-    file.read_exact(&mut magic)
-        .map_err(|err| format!("Не удалось проверить заголовок установщика: {err}"))?;
+    let mut dos_header = [0u8; 0x40];
+    file.read_exact(&mut dos_header)
+        .map_err(|err| format!("Не удалось проверить DOS-заголовок установщика: {err}"))?;
 
-    if &magic != b"MZ" {
+    if &dos_header[0..2] != b"MZ" {
         return Err("Скачанный файл не является корректным исполняемым файлом Windows (.exe)".to_string());
+    }
+
+    let e_lfanew = u32::from_le_bytes([
+        dos_header[0x3C],
+        dos_header[0x3D],
+        dos_header[0x3E],
+        dos_header[0x3F],
+    ]) as u64;
+
+    if e_lfanew < 0x40 || e_lfanew.checked_add(4).is_none_or(|end| end > meta.len()) {
+        return Err(
+            "Скачанный файл установщика имеет повреждённый заголовок PE (некорректное смещение e_lfanew)"
+                .to_string(),
+        );
+    }
+
+    file.seek(SeekFrom::Start(e_lfanew))
+        .map_err(|err| format!("Не удалось перейти к PE-заголовку установщика: {err}"))?;
+    let mut pe_sig = [0u8; 4];
+    file.read_exact(&mut pe_sig)
+        .map_err(|err| format!("Не удалось прочитать PE-сигнатуру установщика: {err}"))?;
+
+    if &pe_sig != b"PE\0\0" {
+        return Err(
+            "Скачанный файл не является корректным PE-приложением Windows (.exe)".to_string(),
+        );
     }
 
     Ok(())
 }
 
 fn spawn_interactive_setup(setup_path: &std::path::Path) -> Result<(), String> {
-    std::process::Command::new(setup_path)
-        .spawn()
-        .map_err(|err| {
-            if err.raw_os_error() == Some(740) {
-                "Недостаточно прав для запуска установщика обновления (ошибка 740).".to_string()
-            } else {
-                format!("Не удалось запустить установщик обновления: {err}")
-            }
-        })?;
+    match std::process::Command::new(setup_path).spawn() {
+        Ok(_) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(740) => spawn_setup_elevated(setup_path),
+        Err(err) => Err(format!("Не удалось запустить установщик обновления: {err}")),
+    }
+}
+
+#[cfg(windows)]
+fn spawn_setup_elevated(setup_path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide_path: Vec<u16> = setup_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    if wide_path
+        .iter()
+        .take(wide_path.len().saturating_sub(1))
+        .any(|&ch| ch == 0)
+    {
+        return Err("Путь к установщику обновления содержит недопустимый нулевой символ".to_string());
+    }
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+
+    // SAFETY: `verb` и `wide_path` — валидные null-terminated UTF-16 строки;
+    // аргументы передаются напрямую без shell/cmd.exe, результат <= 32 трактуется как ошибка ShellExecuteW.
+    let res = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            wide_path.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    if (res as isize) <= 32 {
+        return Err(format!(
+            "Не удалось запросить права администратора для запуска установщика обновления (код {})",
+            res as isize
+        ));
+    }
+
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn spawn_setup_elevated(_setup_path: &std::path::Path) -> Result<(), String> {
+    Err("Недостаточно прав для запуска установщика обновления (ошибка 740).".to_string())
 }
 
 fn emit_self_progress(app_handle: &AppHandle, event: SelfUpdateProgressEvent) {
@@ -661,6 +978,15 @@ fn emit_self_progress(app_handle: &AppHandle, event: SelfUpdateProgressEvent) {
 }
 
 fn emit_self_cancelled(app_handle: &AppHandle) {
+    if let Some(tray_state) = app_handle.try_state::<TrayRuntimeState>() {
+        tray_state.record_task_outcome(
+            "«Обновщик»",
+            tray::TaskOutcomeKind::SelfUpdate,
+            false,
+            true,
+            None,
+        );
+    }
     emit_self_progress(
         app_handle,
         SelfUpdateProgressEvent {
@@ -674,6 +1000,15 @@ fn emit_self_cancelled(app_handle: &AppHandle) {
 }
 
 fn emit_self_failed(app_handle: &AppHandle, message: String) {
+    if let Some(tray_state) = app_handle.try_state::<TrayRuntimeState>() {
+        tray_state.record_task_outcome(
+            "«Обновщик»",
+            tray::TaskOutcomeKind::SelfUpdate,
+            false,
+            false,
+            None,
+        );
+    }
     emit_self_progress(
         app_handle,
         SelfUpdateProgressEvent {
@@ -778,8 +1113,27 @@ mod tests {
         let mut pe_bytes = vec![0u8; 70 * 1024];
         pe_bytes[0] = b'M';
         pe_bytes[1] = b'Z';
+        pe_bytes[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe_bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
         std::fs::write(&valid, pe_bytes).expect("write valid pe mock");
         assert!(validate_setup_executable(&valid).is_ok());
+
+        let bad_lfanew = base.join("bad-lfanew.exe");
+        let mut bad_offset = vec![0u8; 70 * 1024];
+        bad_offset[0] = b'M';
+        bad_offset[1] = b'Z';
+        bad_offset[0x3C..0x40].copy_from_slice(&0xFFFF_0000u32.to_le_bytes());
+        std::fs::write(&bad_lfanew, bad_offset).expect("write bad lfanew mock");
+        assert!(validate_setup_executable(&bad_lfanew).is_err());
+
+        let bad_pe_sig = base.join("bad-pe.exe");
+        let mut bad_sig = vec![0u8; 70 * 1024];
+        bad_sig[0] = b'M';
+        bad_sig[1] = b'Z';
+        bad_sig[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bad_sig[0x80..0x84].copy_from_slice(b"NOPE");
+        std::fs::write(&bad_pe_sig, bad_sig).expect("write bad pe sig mock");
+        assert!(validate_setup_executable(&bad_pe_sig).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -796,6 +1150,47 @@ mod tests {
         let mid_install = "### Установка\n- Фикс прав\n\n### Безопасность\n- Проверка SHA-256";
         let cleaned_mid = clean_self_update_notes(mid_install, "1.5.0", "1.4.2");
         assert_eq!(cleaned_mid, mid_install);
+
+        let tricky = "<!-- comment -->\r## Обновщик...\r\n### Поддержка C#\r\n```md\r\n### Установка\r\n```\r\n####### Не заголовок";
+        let cleaned_tricky = clean_self_update_notes(tricky, "1.5.0", "1.4.2");
+        assert!(!cleaned_tricky.contains("<!-- comment -->"));
+        assert!(cleaned_tricky.contains("## Обновщик..."));
+        assert!(cleaned_tricky.contains("### Поддержка C#"));
+        assert!(cleaned_tricky.contains("```md\n### Установка\n```"));
+        assert!(cleaned_tricky.contains("####### Не заголовок"));
+    }
+
+    #[test]
+    fn picks_sidecar_sha256_url_when_digest_missing_and_encodes_fallback_html_url() -> Result<(), String> {
+        let json = r###"{
+          "tag_name": "v1.5.1+build 1",
+          "draft": false,
+          "prerelease": false,
+          "html_url": "https://evil.example.com/spoof",
+          "body": "- Фикс",
+          "assets": [
+            {
+              "name": "Obnovshik-Setup-1.5.1.exe",
+              "browser_download_url": "https://github.com/qpwqp069-sys/Obnovshik/releases/download/v1.5.1/Obnovshik-Setup-1.5.1.exe"
+            },
+            {
+              "name": "Obnovshik-Setup-1.5.1.exe.sha256",
+              "browser_download_url": "https://github.com/qpwqp069-sys/Obnovshik/releases/download/v1.5.1/Obnovshik-Setup-1.5.1.exe.sha256"
+            }
+          ]
+        }"###;
+        let parsed = parse_self_release_json(json, "1.5.0")?;
+        assert_eq!(
+            parsed.html_url,
+            "https://github.com/qpwqp069-sys/Obnovshik/releases/tag/v1.5.1%2Bbuild%201"
+        );
+        let asset = parsed.asset.expect("setup asset should exist");
+        assert!(asset.sha256.is_none());
+        assert_eq!(
+            asset.sha256_url.as_deref(),
+            Some("https://github.com/qpwqp069-sys/Obnovshik/releases/download/v1.5.1/Obnovshik-Setup-1.5.1.exe.sha256")
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -834,6 +1229,21 @@ mod tests {
         assert!(cached2);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(first, second);
+
+        // Истёкший TTL сбрасывает кэш.
+        let expiring = SelfUpdateCache::with_ttl(Duration::from_millis(25));
+        expiring.store(first.clone());
+        assert!(expiring.get().is_some());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(expiring.get().is_none());
+
+        // Релиз без asset не кэшируется.
+        let no_asset = ParsedSelfRelease {
+            asset: None,
+            ..first
+        };
+        cache.store(no_asset);
+        assert!(cache.get().is_none());
         Ok(())
     }
 
@@ -842,8 +1252,6 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        // Проверяем, что политика GithubOnly разрешает редирект с github.com на objects.githubusercontent.com
-        // и блокирует сторонний домен.
         let initial = Url::parse(SELF_LATEST_API_URL).map_err(|e| e.to_string())?;
         let cdn = Url::parse("https://objects.githubusercontent.com/release-asset/123")
             .map_err(|e| e.to_string())?;
@@ -852,7 +1260,6 @@ mod tests {
         assert!(crate::github::validate_url_for_hop(&cdn, &RedirectPolicy::GithubOnly, false).is_ok());
         assert!(crate::github::validate_url_for_hop(&evil, &RedirectPolicy::GithubOnly, false).is_err());
 
-        // Проверяем на локальном сервере, что `send_get_checked_raw` проходит 302-редирект, а не падает с HTTP 302.
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| e.to_string())?;
@@ -880,7 +1287,9 @@ mod tests {
             .no_proxy()
             .build()
             .map_err(|e| e.to_string())?;
-        let resp = send_get_checked_raw(
+
+        // 1) Не-HTTPS адрес по-прежнему отклоняется политикой GithubOnly до сети.
+        let blocked = send_get_checked_raw(
             &client,
             &format!("http://{addr}/start"),
             &RedirectPolicy::GithubOnly,
@@ -888,11 +1297,35 @@ mod tests {
             false,
             Some(Duration::from_secs(5)),
             &[],
+            true,
         )
         .await;
+        assert!(blocked.is_err());
+
+        // 2) Сам механизм обработки 302-редиректа проходит переход 302 -> 200 и возвращает тело "ok".
+        let resp = crate::github::send_get_checked_with_validator(
+            &client,
+            &format!("http://{addr}/start"),
+            "test",
+            false,
+            Some(Duration::from_secs(5)),
+            &[],
+            |url, _| {
+                if url.host_str() == Some("127.0.0.1") {
+                    Ok(())
+                } else {
+                    Err("unexpected host".to_string())
+                }
+            },
+        )
+        .await
+        .map_err(|err| match err {
+            FetchHttpError::HttpStatus { message, .. } | FetchHttpError::Other(message) => message,
+        })?;
+        let body = read_text_limited(resp, 64, Duration::from_secs(5), "test", false).await?;
+        assert_eq!(body, "ok");
+
         server.abort();
-        // Должно отклониться как не-HTTPS до выполнения сетевого запроса (проверка безопасности сохраняется).
-        assert!(resp.is_err());
         Ok(())
     }
 }

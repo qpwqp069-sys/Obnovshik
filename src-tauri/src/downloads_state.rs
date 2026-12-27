@@ -3,12 +3,25 @@ use crate::logger;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static STATE_MUTEX: Mutex<()> = Mutex::new(());
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const MAX_DOWNLOAD_FILENAME_CHARS: usize = 180;
+const RENAME_RETRY_DELAYS_MS: &[u64] = &[20, 40, 80, 160];
+
+/// Типизированная ошибка открытия скачанного файла в Проводнике Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenFolderError {
+    FileMissing(String),
+    InvalidPath(String),
+    LaunchFailed(String),
+}
 
 /// Информация о портативном файле, скачанном в папку пользователя «Загрузки».
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -26,9 +39,10 @@ pub fn downloads_state_path() -> PathBuf {
     logger::app_data_dir().join("downloads_state.json")
 }
 
-/// Определяет папку пользователя «Загрузки» (`FOLDERID_Downloads` с fallback на `%USERPROFILE%\Downloads`).
+/// Определяет папку пользователя «Загрузки» (`FOLDERID_Downloads` с fallback на `%USERPROFILE%\Downloads`)
+/// и создаёт её, если она отсутствует.
 pub fn resolve_downloads_dir() -> Result<PathBuf, String> {
-    let dir = resolve_known_downloads_dir().or_else(fallback_userprofile_downloads).ok_or_else(|| {
+    let dir = resolve_downloads_dir_no_create().ok_or_else(|| {
         "Не удалось определить папку пользователя «Загрузки» (Downloads)".to_string()
     })?;
 
@@ -42,6 +56,10 @@ pub fn resolve_downloads_dir() -> Result<PathBuf, String> {
     }
 
     Ok(dir)
+}
+
+fn resolve_downloads_dir_no_create() -> Option<PathBuf> {
+    resolve_known_downloads_dir().or_else(fallback_userprofile_downloads)
 }
 
 #[cfg(windows)]
@@ -60,7 +78,6 @@ fn resolve_known_downloads_dir() -> Option<PathBuf> {
     }
 
     let result = if hr == 0 {
-        // SAFETY: `SHGetKnownFolderPath` при S_OK возвращает null-terminated UTF-16 строку.
         let mut len = 0usize;
         while len < 32768 {
             // SAFETY: чтение в пределах строки до завершающего нуля.
@@ -101,6 +118,33 @@ fn fallback_userprofile_downloads() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join("Downloads"))
 }
 
+fn is_reserved_windows_device_name(filename: &str) -> bool {
+    let stem = filename
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    if stem.is_empty() {
+        return false;
+    }
+
+    let upper = stem.to_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+        if rest.chars().count() == 1 {
+            if let Some(ch) = rest.chars().next() {
+                if ('1'..='9').contains(&ch) || matches!(ch, '¹' | '²' | '³') {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 /// Проверяет и очищает имя файла для безопасной записи в папку «Загрузки».
 pub fn sanitize_download_filename(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -110,7 +154,7 @@ pub fn sanitize_download_filename(raw: &str) -> Result<String, String> {
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
         return Err(format!("Недопустимые разделители пути в имени файла: \"{trimmed}\""));
     }
-    if trimmed == "." || trimmed == ".." || trimmed.ends_with('.') || trimmed.ends_with(' ') {
+    if trimmed == "." || trimmed == ".." || trimmed.ends_with('.') {
         return Err(format!("Недопустимое имя файла: \"{trimmed}\""));
     }
 
@@ -121,22 +165,43 @@ pub fn sanitize_download_filename(raw: &str) -> Result<String, String> {
     {
         return Err(format!("Недопустимые символы Windows в имени файла: \"{trimmed}\""));
     }
+    if trimmed.encode_utf16().count() > MAX_DOWNLOAD_FILENAME_CHARS {
+        return Err(format!(
+            "Имя файла слишком длинное (максимум {MAX_DOWNLOAD_FILENAME_CHARS} символов): \"{trimmed}\""
+        ));
+    }
+    if is_reserved_windows_device_name(trimmed) {
+        return Err(format!(
+            "Зарезервированное имя устройства Windows недопустимо: \"{trimmed}\""
+        ));
+    }
 
     Ok(trimmed.to_string())
 }
 
 /// Проверяет состояние всех программ режима `download` по `downloads_state.json`
-/// и наличию файлов на диске; удалённые вручную файлы автоматически очищаются из состояния.
+/// и наличию файлов на диске; удалённые вручную файлы автоматически очищаются из состояния,
+/// но только если сама папка «Загрузки» сейчас доступна.
 pub fn scan_downloaded_apps(apps: &[AppConfig]) -> Result<HashMap<String, DownloadedAppRecord>, String> {
-    scan_downloaded_apps_at(apps, &downloads_state_path())
+    let downloads_dir = resolve_downloads_dir_no_create();
+    scan_downloaded_apps_at(apps, &downloads_state_path(), downloads_dir.as_deref())
 }
 
 fn scan_downloaded_apps_at(
     apps: &[AppConfig],
     state_path: &Path,
+    downloads_dir: Option<&Path>,
 ) -> Result<HashMap<String, DownloadedAppRecord>, String> {
     let _guard = STATE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let mut state = load_state_from_path(state_path)?;
+    let downloads_dir_available = downloads_dir.is_some_and(is_accessible_dir);
+
+    if !downloads_dir_available {
+        logger::log_line(
+            "Режим download: папка «Загрузки» временно недоступна — пропускаем очистку записей в журнале загрузок",
+        );
+    }
+
     let mut dirty = false;
     let mut active = HashMap::new();
 
@@ -147,6 +212,11 @@ fn scan_downloaded_apps_at(
         let Some(record) = state.get(&app.id).cloned() else {
             continue;
         };
+
+        if !downloads_dir_available {
+            active.insert(app.id.clone(), record);
+            continue;
+        }
 
         let path = Path::new(&record.file_path);
         if is_existing_local_file(path) {
@@ -179,7 +249,7 @@ pub fn get_recorded_file_path(app_id: &str) -> Result<Option<PathBuf>, String> {
         .map(|rec| PathBuf::from(&rec.file_path)))
 }
 
-/// Сохраняет запись о новом скачанном файле и только после этого удаляет предыдущий файл
+/// Сохраняет запись о новом скачанном файле и в той же критической секции удаляет предыдущий файл
 /// в «Загрузках», если имя файла изменилось (например, `rufus-4.16.exe` -> `rufus-4.17.exe`).
 pub fn save_download_record_and_cleanup_old(
     app_id: &str,
@@ -200,15 +270,28 @@ pub fn save_download_record_and_cleanup_old(
         downloaded_at_unix: current_unix_timestamp(),
     };
 
-    {
-        let _guard = STATE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = load_state_from_path(&state_path)?;
-        state.insert(app_id.to_string(), record);
-        save_state_to_path(&state_path, &state)?;
+    let _guard = STATE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = load_state_from_path(&state_path)?;
+    let current_recorded_path = state
+        .get(app_id)
+        .filter(|rec| !rec.file_path.trim().is_empty())
+        .map(|rec| PathBuf::from(&rec.file_path));
+
+    state.insert(app_id.to_string(), record);
+    save_state_to_path(&state_path, &state)?;
+
+    let mut to_cleanup: Vec<PathBuf> = Vec::new();
+    if let Some(prev) = old_path {
+        to_cleanup.push(prev.to_path_buf());
+    }
+    if let Some(curr) = current_recorded_path {
+        if !to_cleanup.iter().any(|p| paths_match(p, &curr)) {
+            to_cleanup.push(curr);
+        }
     }
 
-    if let Some(prev_path) = old_path {
-        cleanup_previous_download_file(prev_path, new_path, downloads_dir, app_id);
+    for prev_path in to_cleanup {
+        cleanup_previous_download_file(&prev_path, new_path, downloads_dir, app_id);
     }
 
     Ok(())
@@ -231,7 +314,7 @@ fn cleanup_previous_download_file(
         return;
     }
 
-    match std::fs::remove_file(prev_path) {
+    match remove_file_handling_readonly(prev_path) {
         Ok(()) => logger::log_line(&format!(
             "Удалён устаревший файл для \"{app_id}\": {}",
             prev_path.display()
@@ -245,8 +328,11 @@ fn cleanup_previous_download_file(
 }
 
 /// Удаляет сохранённый файл из папки «Загрузки» (если существует) и очищает запись в `downloads_state.json`.
+/// Не создаёт папку «Загрузки», если она отсутствует.
 pub fn remove_downloaded_app(app_id: &str) -> Result<(), String> {
-    let downloads_dir = resolve_downloads_dir()?;
+    let downloads_dir = resolve_downloads_dir_no_create().ok_or_else(|| {
+        "Не удалось определить папку пользователя «Загрузки» (Downloads)".to_string()
+    })?;
     remove_downloaded_app_at(app_id, &downloads_state_path(), &downloads_dir)
 }
 
@@ -266,7 +352,7 @@ fn remove_downloaded_app_at(
         return Err("Путь к удаляемому файлу находится вне папки «Загрузки»".to_string());
     }
 
-    match std::fs::remove_file(&target_path) {
+    match remove_file_handling_readonly(&target_path) {
         Ok(()) => logger::log_line(&format!(
             "Режим download: удалён файл {} для \"{app_id}\"",
             target_path.display()
@@ -289,58 +375,123 @@ fn remove_downloaded_app_at(
     Ok(())
 }
 
+fn remove_file_handling_readonly(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perms);
+                    return std::fs::remove_file(path);
+                }
+            }
+            Err(err)
+        }
+        other => other,
+    }
+}
+
 /// Открывает Проводник Windows и выделяет скачанный файл указанной программы.
-pub fn open_app_download_in_folder(app_id: &str) -> Result<(), String> {
-    let downloads_dir = resolve_downloads_dir()?;
+pub fn open_app_download_in_folder(app_id: &str) -> Result<(), OpenFolderError> {
+    let downloads_dir = resolve_downloads_dir_no_create().ok_or_else(|| {
+        OpenFolderError::InvalidPath(
+            "Не удалось определить папку пользователя «Загрузки» (Downloads)".to_string(),
+        )
+    })?;
+    if !is_accessible_dir(&downloads_dir) {
+        return Err(OpenFolderError::InvalidPath(
+            "Папка «Загрузки» сейчас недоступна. Проверьте подключение диска и повторите попытку"
+                .to_string(),
+        ));
+    }
+
     let state_path = downloads_state_path();
 
     let record_path = {
         let _guard = STATE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = load_state_from_path(&state_path)?;
+        let mut state = load_state_from_path(&state_path).map_err(OpenFolderError::InvalidPath)?;
         let Some(record) = state.get(app_id).cloned() else {
-            return Err("Скачанный файл для этой программы не найден в журнале загрузок".to_string());
+            return Err(OpenFolderError::FileMissing(
+                "Скачанный файл для этой программы не найден в журнале загрузок".to_string(),
+            ));
         };
-        let path = PathBuf::from(&record.file_path);
+        let cleaned_str = strip_verbatim_prefix(record.file_path.trim()).to_string();
+        let path = PathBuf::from(&cleaned_str);
+        if !is_path_inside_dir(&path, &downloads_dir) {
+            return Err(OpenFolderError::InvalidPath(
+                "Путь к файлу находится вне папки «Загрузки»".to_string(),
+            ));
+        }
         if !is_existing_local_file(&path) {
             state.remove(app_id);
             let _ = save_state_to_path(&state_path, &state);
-            return Err("Файл больше не найден в папке «Загрузки». Нажмите «Проверить обновления» или скачайте программу заново.".to_string());
+            return Err(OpenFolderError::FileMissing(
+                "Файл больше не найден в папке «Загрузки». Нажмите «Проверить обновления» или скачайте программу заново."
+                    .to_string(),
+            ));
         }
         path
     };
-
-    if !is_path_inside_dir(&record_path, &downloads_dir) {
-        return Err("Путь к файлу находится вне папки «Загрузки»".to_string());
-    }
 
     launch_explorer_select(&record_path)
 }
 
 #[cfg(windows)]
-fn launch_explorer_select(file_path: &Path) -> Result<(), String> {
+fn resolve_explorer_path() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|v| !v.is_empty())
+    {
+        let candidate = PathBuf::from(root).join("explorer.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("explorer.exe")
+}
+
+#[cfg(windows)]
+fn launch_explorer_select(file_path: &Path) -> Result<(), OpenFolderError> {
     use std::os::windows::process::CommandExt;
 
     let raw_display = file_path.to_string_lossy();
     let display_path = strip_verbatim_prefix(&raw_display);
-    if display_path.contains('"') {
-        return Err("Недопустимый символ кавычки в пути файла".to_string());
+    if display_path.is_empty()
+        || display_path.contains('"')
+        || display_path.contains('\0')
+        || display_path.contains('\r')
+        || display_path.contains('\n')
+    {
+        return Err(OpenFolderError::InvalidPath(
+            "Недопустимые символы в пути файла".to_string(),
+        ));
     }
 
-    Command::new("explorer.exe")
+    let explorer = resolve_explorer_path();
+    Command::new(&explorer)
         .raw_arg(format!("/select,\"{display_path}\""))
         .spawn()
-        .map_err(|err| format!("Не удалось открыть Проводник для файла {display_path}: {err}"))?;
+        .map_err(|err| {
+            OpenFolderError::LaunchFailed(format!(
+                "Не удалось открыть Проводник для файла {display_path}: {err}"
+            ))
+        })?;
 
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn launch_explorer_select(_file_path: &Path) -> Result<(), String> {
-    Err("Открытие в Проводнике поддерживается только в Windows".to_string())
+fn launch_explorer_select(_file_path: &Path) -> Result<(), OpenFolderError> {
+    Err(OpenFolderError::LaunchFailed(
+        "Открытие в Проводнике поддерживается только в Windows".to_string(),
+    ))
 }
 
-#[cfg(windows)]
 fn strip_verbatim_prefix(path: &str) -> &str {
+    if path.starts_with(r"\\?\UNC\") || path.starts_with(r"\\?\unc\") {
+        return path;
+    }
     path.strip_prefix(r"\\?\").unwrap_or(path)
 }
 
@@ -350,12 +501,17 @@ fn load_state_from_path(path: &Path) -> Result<HashMap<String, DownloadedAppReco
             if raw.trim().is_empty() {
                 return Ok(HashMap::new());
             }
-            serde_json::from_str(&raw).map_err(|err| {
-                format!(
-                    "Не удалось разобрать журнал загрузок {}: {err}",
-                    path.display()
-                )
-            })
+            match serde_json::from_str(&raw) {
+                Ok(parsed) => Ok(parsed),
+                Err(err) => {
+                    logger::log_line(&format!(
+                        "Повреждён журнал загрузок {}: {err}. Сохраняем копию в .corrupt и восстанавливаем пустое состояние",
+                        path.display()
+                    ));
+                    backup_corrupt_state_file(path);
+                    Ok(HashMap::new())
+                }
+            }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(HashMap::new()),
         Err(err) => Err(format!(
@@ -363,6 +519,22 @@ fn load_state_from_path(path: &Path) -> Result<HashMap<String, DownloadedAppReco
             path.display()
         )),
     }
+}
+
+fn backup_corrupt_state_file(path: &Path) {
+    let corrupt_path = path.with_file_name(format!(
+        "{}.corrupt",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("downloads_state.json")
+    ));
+    if let Err(copy_err) = std::fs::copy(path, &corrupt_path) {
+        logger::log_line(&format!(
+            "Не удалось сохранить резервную копию повреждённого журнала {}: {copy_err}",
+            corrupt_path.display()
+        ));
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 fn save_state_to_path(
@@ -381,7 +553,13 @@ fn save_state_to_path(
     let serialized = serde_json::to_string_pretty(state)
         .map_err(|err| format!("Не удалось сериализовать журнал загрузок: {err}"))?;
 
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("downloads_state.json");
+    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
+
     {
         let mut file = OpenOptions::new()
             .create(true)
@@ -402,9 +580,13 @@ fn save_state_to_path(
             let _ = std::fs::remove_file(&tmp_path);
             format!("Ошибка сохранения временного файла состояния: {err}")
         })?;
+        file.sync_all().map_err(|err| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Ошибка синхронизации временного файла состояния на диск: {err}")
+        })?;
     }
 
-    std::fs::rename(&tmp_path, path).map_err(|err| {
+    rename_with_retry(&tmp_path, path).map_err(|err| {
         let _ = std::fs::remove_file(&tmp_path);
         format!(
             "Не удалось обновить файл состояния {}: {err}",
@@ -413,38 +595,110 @@ fn save_state_to_path(
     })
 }
 
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..=RENAME_RETRY_DELAYS_MS.len() {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = err.kind() == ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32 | 33));
+                last_err = Some(err);
+                if !retryable || attempt >= RENAME_RETRY_DELAYS_MS.len() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(RENAME_RETRY_DELAYS_MS[attempt]));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("неизвестная ошибка переименования")))
+}
+
+fn is_accessible_dir(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    let stripped = strip_verbatim_prefix(raw.trim());
+    if stripped.is_empty() {
+        return false;
+    }
+    std::fs::metadata(stripped).is_ok_and(|meta| meta.is_dir())
+}
+
 fn is_existing_local_file(path: &Path) -> bool {
     let Some(raw) = path.to_str() else {
         return false;
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+    let stripped = strip_verbatim_prefix(raw.trim());
+    if stripped.is_empty()
+        || stripped.contains('\0')
+        || stripped.starts_with(r"\\")
+        || stripped.starts_with("//")
+    {
         return false;
     }
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+    std::fs::metadata(stripped).is_ok_and(|meta| meta.is_file())
 }
 
 fn is_path_inside_dir(candidate: &Path, dir: &Path) -> bool {
-    if let (Ok(canon_cand), Ok(canon_dir)) = (std::fs::canonicalize(candidate), std::fs::canonicalize(dir)) {
-        return canon_cand.starts_with(&canon_dir);
+    let (norm_cand, norm_dir) = match (std::fs::canonicalize(candidate), std::fs::canonicalize(dir))
+    {
+        (Ok(canon_cand), Ok(canon_dir)) => {
+            (normalize_for_compare(&canon_cand), normalize_for_compare(&canon_dir))
+        }
+        _ => (normalize_for_compare(candidate), normalize_for_compare(dir)),
+    };
+
+    if norm_cand.is_empty() || norm_dir.is_empty() || norm_cand == norm_dir {
+        return false;
     }
-    let norm_cand = normalize_for_compare(candidate);
-    let norm_dir = normalize_for_compare(dir);
-    !norm_cand.is_empty() && norm_cand != norm_dir && norm_cand.starts_with(&format!("{norm_dir}\\"))
+    norm_cand.starts_with(&format!("{norm_dir}\\"))
 }
 
 fn paths_match(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        return ca == cb;
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => normalize_for_compare(&ca) == normalize_for_compare(&cb),
+        _ => normalize_for_compare(a) == normalize_for_compare(b),
     }
-    normalize_for_compare(a) == normalize_for_compare(b)
 }
 
 fn normalize_for_compare(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let raw = path.to_string_lossy();
+    let stripped = strip_verbatim_prefix(raw.trim()).replace('/', "\\");
+    let mut stack: Vec<String> = Vec::new();
+    let mut prefix: Option<String> = None;
+
+    for comp in Path::new(&stripped).components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix = Some(p.as_os_str().to_string_lossy().to_lowercase());
+            }
+            Component::RootDir => {}
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = stack.pop();
+            }
+            Component::Normal(part) => {
+                let part_str = part.to_string_lossy().to_lowercase();
+                if !part_str.is_empty() {
+                    stack.push(part_str);
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if let Some(p) = prefix {
+        out.push_str(&p);
+    }
+    for seg in stack {
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(&seg);
+    }
+
+    out.trim_end_matches('\\').to_string()
 }
 
 fn current_unix_timestamp() -> u64 {
@@ -469,6 +723,117 @@ mod tests {
         assert!(sanitize_download_filename(r"sub\evil.exe").is_err());
         assert!(sanitize_download_filename("bad:name.exe").is_err());
         assert!(sanitize_download_filename("trailingdot.").is_err());
+
+        for reserved in [
+            "CON",
+            "con",
+            "CON.exe",
+            "PRN.txt",
+            "AUX",
+            "NUL.zip",
+            "COM1",
+            "com9.exe",
+            "LPT1.bin",
+            "COM¹",
+            "LPT³.exe",
+        ] {
+            assert!(
+                sanitize_download_filename(reserved).is_err(),
+                "expected reserved name error for {reserved}"
+            );
+        }
+
+        let long_name = format!("{}.exe", "a".repeat(MAX_DOWNLOAD_FILENAME_CHARS));
+        assert!(sanitize_download_filename(&long_name).is_err());
+    }
+
+    #[test]
+    fn checks_path_containment_with_traversal_equal_dir_and_cyrillic_case() {
+        let dir = Path::new(r"C:\Users\Пользователь\Downloads");
+        assert!(!is_path_inside_dir(dir, dir));
+        assert!(!is_path_inside_dir(
+            Path::new(r"C:\Users\пользователь\Downloads\"),
+            dir
+        ));
+        assert!(is_path_inside_dir(
+            Path::new(r"\\?\C:\Users\пользователь\Downloads\rufus-4.16.exe"),
+            dir
+        ));
+        assert!(!is_path_inside_dir(
+            Path::new(r"C:\Users\Пользователь\Downloads\..\Desktop\evil.exe"),
+            dir
+        ));
+        assert!(!is_path_inside_dir(
+            Path::new(r"C:\Users\Пользователь\Downloads2\evil.exe"),
+            dir
+        ));
+    }
+
+    #[test]
+    fn backs_up_corrupt_state_and_recovers_empty_map() -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!(
+            "obnovshik-corrupt-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let state_file = base.join("downloads_state.json");
+        std::fs::write(&state_file, b"{ not valid json").map_err(|e| e.to_string())?;
+
+        let loaded = load_state_from_path(&state_file)?;
+        assert!(loaded.is_empty());
+        assert!(base.join("downloads_state.json.corrupt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_records_when_downloads_dir_is_unavailable() -> Result<(), String> {
+        let base = std::env::temp_dir().join(format!(
+            "obnovshik-offline-dl-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let state_file = base.join("downloads_state.json");
+        let missing_dir = base.join("offline_downloads");
+        let mut state = HashMap::new();
+        state.insert(
+            "rufus".to_string(),
+            DownloadedAppRecord {
+                version: "4.16".to_string(),
+                tag: Some("v4.16".to_string()),
+                file_path: missing_dir.join("rufus-4.16.exe").to_string_lossy().into_owned(),
+                filename: "rufus-4.16.exe".to_string(),
+                downloaded_at_unix: 100,
+            },
+        );
+        save_state_to_path(&state_file, &state)?;
+
+        let apps = vec![AppConfig {
+            id: "rufus".to_string(),
+            name: "Rufus".to_string(),
+            category: "Утилиты".to_string(),
+            description: "USB".to_string(),
+            registry_patterns: vec![],
+            registry_pattern: None,
+            process_name: String::new(),
+            extra_process_names: vec![],
+            scoped_process_names: vec![],
+            repo: Some("pbatard/rufus".to_string()),
+            installer_mask: "rufus-*.exe".to_string(),
+            installer_exclude: vec![],
+            silent_args: vec![],
+            install_mode: Some(InstallMode::Download),
+            homepage_url: None,
+            source: None,
+        }];
+
+        let scanned = scan_downloaded_apps_at(&apps, &state_file, Some(&missing_dir))?;
+        assert!(scanned.contains_key("rufus"));
+        assert!(load_state_from_path(&state_file)?.contains_key("rufus"));
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 
     #[test]
@@ -500,7 +865,6 @@ mod tests {
         assert!(!old_file.exists());
         assert!(new_file.exists());
 
-        // Повторная очистка уже удалённого файла не падает.
         cleanup_previous_download_file(&old_file, &new_file, &downloads_dir, "rufus");
 
         let loaded = load_state_from_path(&state_file)?;
@@ -530,6 +894,7 @@ mod tests {
                 registry_pattern: None,
                 process_name: String::new(),
                 extra_process_names: vec![],
+                scoped_process_names: vec![],
                 repo: Some("pbatard/rufus".to_string()),
                 installer_mask: "rufus-*.exe".to_string(),
                 installer_exclude: vec![],
@@ -547,6 +912,7 @@ mod tests {
                 registry_pattern: None,
                 process_name: String::new(),
                 extra_process_names: vec![],
+                scoped_process_names: vec![],
                 repo: Some("o/m".to_string()),
                 installer_mask: "deleted.exe".to_string(),
                 installer_exclude: vec![],
@@ -557,7 +923,7 @@ mod tests {
             },
         ];
 
-        let scanned = scan_downloaded_apps_at(&apps, &state_file)?;
+        let scanned = scan_downloaded_apps_at(&apps, &state_file, Some(&downloads_dir))?;
         assert!(scanned.contains_key("rufus"));
         assert!(!scanned.contains_key("missing-app"));
         let after_cleanup = load_state_from_path(&state_file)?;

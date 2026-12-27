@@ -29,6 +29,8 @@ import type {
   FilterTab,
   InstallFailurePayload,
   InstallProgressEvent,
+  OpenFolderErrorCode,
+  OpenFolderFailurePayload,
   ReleaseNotesDto,
   ReleaseNotesState,
   SelfUpdateCheckDto,
@@ -39,7 +41,7 @@ import type {
   TranslationState,
 } from "./types/app";
 
-const GOOGLE_TRANSLATE_URL_TEXT_LIMIT = 1500;
+const GOOGLE_TRANSLATE_URL_LIMIT = 1800;
 
 function legacyCopyText(text: string): boolean {
   const previousFocus = document.activeElement as HTMLElement | null;
@@ -67,6 +69,7 @@ function buildNotesVersionKey(app: AppStatusDto): string {
 interface QueuedInstallTask {
   appId: string;
   targetTag: string | null;
+  queuedByBatch: boolean;
 }
 
 function extractInstallFailure(err: unknown): InstallFailurePayload {
@@ -76,11 +79,17 @@ function extractInstallFailure(err: unknown): InstallFailurePayload {
       fallback_tag: null,
       fallback_version: null,
       cancelled: false,
+      cancel_reason: null,
     };
   }
   if (err && typeof err === "object") {
     const candidate = err as Partial<InstallFailurePayload>;
     if (typeof candidate.message === "string" && candidate.message.trim().length > 0) {
+      const cancelReason =
+        candidate.cancel_reason === "download_cancelled" ||
+        candidate.cancel_reason === "install_cancelled"
+          ? candidate.cancel_reason
+          : null;
       return {
         message: candidate.message,
         fallback_tag:
@@ -90,6 +99,7 @@ function extractInstallFailure(err: unknown): InstallFailurePayload {
             ? candidate.fallback_version
             : null,
         cancelled: Boolean(candidate.cancelled),
+        cancel_reason: cancelReason,
       };
     }
   }
@@ -98,6 +108,35 @@ function extractInstallFailure(err: unknown): InstallFailurePayload {
     fallback_tag: null,
     fallback_version: null,
     cancelled: false,
+    cancel_reason: null,
+  };
+}
+
+function extractOpenFolderFailure(err: unknown): OpenFolderFailurePayload {
+  if (typeof err === "string" && err.trim().length > 0) {
+    return {
+      code: "launch_failed",
+      message: err,
+    };
+  }
+  if (err && typeof err === "object") {
+    const candidate = err as Partial<OpenFolderFailurePayload>;
+    if (typeof candidate.message === "string" && candidate.message.trim().length > 0) {
+      const code: OpenFolderErrorCode =
+        candidate.code === "file_missing" ||
+        candidate.code === "invalid_path" ||
+        candidate.code === "launch_failed"
+          ? candidate.code
+          : "launch_failed";
+      return {
+        code,
+        message: candidate.message,
+      };
+    }
+  }
+  return {
+    code: "launch_failed",
+    message: "Не удалось открыть папку с загруженным файлом",
   };
 }
 
@@ -158,7 +197,7 @@ function formatSummary(
     return hasError ? "Ошибка сканирования реестра" : "Нет отслеживаемых программ";
   }
 
-  const installedCount = apps.filter((a) => a.status !== "not_installed").length;
+  const installedCount = apps.filter((a) => a.is_installed).length;
   if (!hasChecked) {
     return `Программ в каталоге: ${apps.length} · Установлено: ${installedCount}`;
   }
@@ -194,7 +233,7 @@ export function App() {
   const [processCloseError, setProcessCloseError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const [appVersion, setAppVersion] = useState("1.5.0");
+  const [appVersion, setAppVersion] = useState("1.5.1");
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
@@ -217,14 +256,18 @@ export function App() {
   const [translationsById, setTranslationsById] = useState<Record<string, TranslationState>>({});
 
   const queueRef = useRef<QueuedInstallTask[]>([]);
+  const currentTaskRef = useRef<QueuedInstallTask | null>(null);
   const queueBusyRef = useRef(false);
   const isBatchUpdateAllRef = useRef(false);
   const batchStopRequestedRef = useRef(false);
   const appsRef = useRef<AppStatusDto[]>([]);
+  const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
+  const settingsDirtyRef = useRef(false);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const scanRequestIdRef = useRef(0);
   const toastCounterRef = useRef(0);
-  const toastTimersRef = useRef<Set<number>>(new Set());
+  const activeToastIdsRef = useRef<number[]>([]);
+  const toastTimersRef = useRef<Map<number, number[]>>(new Map());
   const exportingLogRef = useRef(false);
   const logRequestIdRef = useRef(0);
   const isLogModalOpenRef = useRef(false);
@@ -258,42 +301,79 @@ export function App() {
   }, [apps]);
 
   useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
     selfUpdateBusyRef.current =
       selfUpdateTask?.stage === "downloading" || selfUpdateTask?.stage === "launching";
   }, [selfUpdateTask]);
 
   useEffect(() => {
-    const timers = toastTimersRef.current;
+    const timersMap = toastTimersRef.current;
     return () => {
+      for (const timers of timersMap.values()) {
+        for (const timerId of timers) {
+          window.clearTimeout(timerId);
+        }
+      }
+      timersMap.clear();
+    };
+  }, []);
+
+  const clearToastTimers = useCallback((id: number) => {
+    const timers = toastTimersRef.current.get(id);
+    if (timers) {
       for (const timerId of timers) {
         window.clearTimeout(timerId);
       }
-      timers.clear();
-    };
+      toastTimersRef.current.delete(id);
+    }
   }, []);
+
+  const dismissToast = useCallback(
+    (id: number) => {
+      clearToastTimers(id);
+      activeToastIdsRef.current = activeToastIdsRef.current.filter(
+        (itemId) => itemId !== id
+      );
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    },
+    [clearToastTimers]
+  );
 
   const pushToast = useCallback(
     (message: string, variant: ToastVariant = "success") => {
       const id = ++toastCounterRef.current;
+      const nextIds = [...activeToastIdsRef.current, id];
+      const evictedIds =
+        nextIds.length > 4 ? nextIds.slice(0, nextIds.length - 4) : [];
+      activeToastIdsRef.current = nextIds.slice(-4);
+      for (const evictedId of evictedIds) {
+        clearToastTimers(evictedId);
+      }
+
       setToasts((prev) =>
         [...prev, { id, message, variant, isClosing: false }].slice(-4)
       );
 
       const fadeTimer = window.setTimeout(() => {
-        toastTimersRef.current.delete(fadeTimer);
         setToasts((prev) =>
           prev.map((item) => (item.id === id ? { ...item, isClosing: true } : item))
         );
       }, 4100);
-      toastTimersRef.current.add(fadeTimer);
 
       const removeTimer = window.setTimeout(() => {
-        toastTimersRef.current.delete(removeTimer);
+        clearToastTimers(id);
+        activeToastIdsRef.current = activeToastIdsRef.current.filter(
+          (itemId) => itemId !== id
+        );
         setToasts((prev) => prev.filter((item) => item.id !== id));
       }, 4500);
-      toastTimersRef.current.add(removeTimer);
+
+      toastTimersRef.current.set(id, [fadeTimer, removeTimer]);
     },
-    []
+    [clearToastTimers]
   );
 
   const runSelfUpdateCheck = useCallback(async (silentOnError: boolean) => {
@@ -304,11 +384,13 @@ export function App() {
     setIsCheckingSelfUpdate(true);
     if (!silentOnError) {
       setSelfUpdateError(null);
+      setSelfUpdateTask((prev) => (prev?.stage === "failed" ? null : prev));
     }
     try {
       const info = await invoke<SelfUpdateCheckDto>("check_self_update");
       setSelfUpdateInfo(info);
       setSelfUpdateError(null);
+      setSelfUpdateTask((prev) => (prev?.stage === "failed" ? null : prev));
     } catch (err) {
       if (!silentOnError) {
         const msg =
@@ -373,8 +455,13 @@ export function App() {
         if (!active) {
           return;
         }
-        setSettings(loaded);
-        if (loaded.auto_check_updates) {
+        if (!settingsDirtyRef.current) {
+          setSettings(loaded);
+        }
+        const shouldAutoCheck = settingsDirtyRef.current
+          ? settingsRef.current.auto_check_updates
+          : loaded.auto_check_updates;
+        if (shouldAutoCheck) {
           void runSelfUpdateCheck(true);
         }
       })
@@ -441,12 +528,16 @@ export function App() {
     void listen<SelfUpdateProgressEvent>("self-update-progress", (event) => {
       const payload = event.payload;
       if (payload.stage === "cancelled") {
+        selfUpdateBusyRef.current = false;
         setIsCancellingSelfUpdate(false);
         setSelfUpdateTask(null);
         pushToast("Скачивание обновления Обновщика отменено", "neutral");
         return;
       }
-      if (payload.stage === "failed" || payload.stage === "launching") {
+      if (payload.stage === "failed") {
+        selfUpdateBusyRef.current = false;
+        setIsCancellingSelfUpdate(false);
+      } else if (payload.stage === "launching") {
         setIsCancellingSelfUpdate(false);
       }
       setSelfUpdateTask({
@@ -492,22 +583,36 @@ export function App() {
     []
   );
 
-  const clearQueuedTasks = useCallback((excludeAppId?: string) => {
-    const hadQueued = queueRef.current.length > 0;
-    queueRef.current = [];
-    setTaskStates((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const [id, st] of Object.entries(next)) {
-        if (id !== excludeAppId && st.stage === "queued") {
-          delete next[id];
-          changed = true;
+  const clearQueuedTasks = useCallback(
+    (excludeAppId?: string, onlyBatch = false): boolean => {
+      const removedIds = new Set<string>();
+      const remaining: QueuedInstallTask[] = [];
+      for (const entry of queueRef.current) {
+        if (entry.appId !== excludeAppId && (!onlyBatch || entry.queuedByBatch)) {
+          removedIds.add(entry.appId);
+        } else {
+          remaining.push(entry);
         }
       }
-      return changed ? next : prev;
-    });
-    return hadQueued;
-  }, []);
+      queueRef.current = remaining;
+      if (removedIds.size === 0) {
+        return false;
+      }
+      setTaskStates((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of removedIds) {
+          if (next[id]?.stage === "queued") {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      return true;
+    },
+    []
+  );
 
   const runQueue = useCallback(async () => {
     if (queueBusyRef.current) {
@@ -526,8 +631,15 @@ export function App() {
     try {
       while (queueRef.current.length > 0) {
         if (batchStopRequestedRef.current) {
-          clearQueuedTasks();
-          break;
+          const cleared = clearQueuedTasks(undefined, true);
+          batchStopRequestedRef.current = false;
+          isBatchUpdateAllRef.current = false;
+          if (cleared) {
+            pushToast("Очередь обновлений остановлена", "neutral");
+          }
+          if (queueRef.current.length === 0) {
+            break;
+          }
         }
 
         const queuedTask = queueRef.current.shift();
@@ -535,13 +647,14 @@ export function App() {
           continue;
         }
 
-        const { appId, targetTag } = queuedTask;
+        const { appId, targetTag, queuedByBatch } = queuedTask;
         const currentApp = appsRef.current.find((item) => item.id === appId);
         if (!currentApp) {
           continue;
         }
 
-        const wasNotInstalled = currentApp.status === "not_installed";
+        const wasNotInstalled = !currentApp.is_installed;
+        currentTaskRef.current = queuedTask;
 
         try {
           const runningProcesses = await invoke<string[]>("check_process_running", {
@@ -564,14 +677,19 @@ export function App() {
             }
           }
 
-          if (batchStopRequestedRef.current) {
+          if (batchStopRequestedRef.current && queuedByBatch) {
             setTaskStates((prev) => {
               const next = { ...prev };
               delete next[appId];
               return next;
             });
-            clearQueuedTasks();
-            break;
+            clearQueuedTasks(undefined, true);
+            batchStopRequestedRef.current = false;
+            isBatchUpdateAllRef.current = false;
+            if (queueRef.current.length === 0) {
+              break;
+            }
+            continue;
           }
 
           const updatedApp = await invoke<AppStatusDto>("install_or_update_app", {
@@ -592,8 +710,12 @@ export function App() {
             return next;
           });
 
-          const versionLabel =
+          const rawVersionLabel =
             updatedApp.installed_version ?? updatedApp.latest_version ?? "";
+          const versionLabel =
+            rawVersionLabel.trim().toLowerCase() === "неизвестно"
+              ? ""
+              : rawVersionLabel.trim();
           const rebootSuffix = updatedApp.reboot_required
             ? " (требуется перезагрузка)"
             : "";
@@ -610,10 +732,16 @@ export function App() {
           }
           pushToast(toastMessage);
 
-          if (batchStopRequestedRef.current && queueRef.current.length > 0) {
-            clearQueuedTasks();
-            pushToast("Очередь обновлений остановлена", "neutral");
-            break;
+          if (queuedByBatch && batchStopRequestedRef.current) {
+            const cleared = clearQueuedTasks(undefined, true);
+            batchStopRequestedRef.current = false;
+            isBatchUpdateAllRef.current = false;
+            if (cleared) {
+              pushToast("Очередь обновлений остановлена", "neutral");
+            }
+            if (queueRef.current.length === 0) {
+              break;
+            }
           }
         } catch (err) {
           const failure = extractInstallFailure(err);
@@ -627,20 +755,25 @@ export function App() {
           });
 
           if (failure.cancelled) {
-            const stopBatch = isBatchUpdateAllRef.current || batchStopRequestedRef.current;
+            const stopBatch =
+              queuedByBatch &&
+              (isBatchUpdateAllRef.current || batchStopRequestedRef.current);
             if (stopBatch) {
-              clearQueuedTasks(appId);
+              clearQueuedTasks(appId, true);
+              isBatchUpdateAllRef.current = false;
+              batchStopRequestedRef.current = false;
             }
             setTaskStates((prev) => {
               const next = { ...prev };
               delete next[appId];
               return next;
             });
-            const cancelToast = failure.message.includes("Установка отменена")
-              ? `Установка ${currentApp.name} отменена`
-              : `Скачивание ${currentApp.name} отменено`;
+            const cancelToast =
+              failure.cancel_reason === "install_cancelled"
+                ? `Установка ${currentApp.name} отменена`
+                : `Скачивание ${currentApp.name} отменено`;
             pushToast(cancelToast, "neutral");
-            if (stopBatch) {
+            if (stopBatch && queueRef.current.length === 0) {
               break;
             }
             continue;
@@ -661,14 +794,23 @@ export function App() {
             },
           }));
 
-          if (batchStopRequestedRef.current && queueRef.current.length > 0) {
-            clearQueuedTasks();
-            pushToast("Очередь обновлений остановлена", "neutral");
-            break;
+          if (queuedByBatch && batchStopRequestedRef.current) {
+            const cleared = clearQueuedTasks(undefined, true);
+            batchStopRequestedRef.current = false;
+            isBatchUpdateAllRef.current = false;
+            if (cleared) {
+              pushToast("Очередь обновлений остановлена", "neutral");
+            }
+            if (queueRef.current.length === 0) {
+              break;
+            }
           }
+        } finally {
+          currentTaskRef.current = null;
         }
       }
     } finally {
+      currentTaskRef.current = null;
       isBatchUpdateAllRef.current = false;
       batchStopRequestedRef.current = false;
       queueBusyRef.current = false;
@@ -682,14 +824,17 @@ export function App() {
   }, [askUserToCloseProcess, clearQueuedTasks, pushToast]);
 
   const enqueueInstallTasks = useCallback(
-    (tasks: QueuedInstallTask[], asUpdateAllBatch = false) => {
+    (
+      tasks: Array<Omit<QueuedInstallTask, "queuedByBatch">>,
+      asUpdateAllBatch = false
+    ) => {
       const pendingSet = new Set(queueRef.current.map((entry) => entry.appId));
       const added: string[] = [];
 
       for (const task of tasks) {
         if (!pendingSet.has(task.appId)) {
           pendingSet.add(task.appId);
-          queueRef.current.push(task);
+          queueRef.current.push({ ...task, queuedByBatch: asUpdateAllBatch });
           added.push(task.appId);
         }
       }
@@ -745,15 +890,23 @@ export function App() {
   const handleCancelDownload = useCallback(
     async (appId: string) => {
       setCancellingIds((prev) => ({ ...prev, [appId]: true }));
-      const isBatch = isBatchUpdateAllRef.current;
-      if (isBatch) {
+      const isBatch =
+        isBatchUpdateAllRef.current &&
+        currentTaskRef.current?.appId === appId &&
+        currentTaskRef.current.queuedByBatch;
+      const hasBatchQueued =
+        isBatch &&
+        queueRef.current.some(
+          (entry) => entry.appId !== appId && entry.queuedByBatch
+        );
+      if (isBatch && hasBatchQueued) {
         batchStopRequestedRef.current = true;
       }
 
       try {
         const cancelled = await invoke<boolean>("cancel_download", { appId });
         if (isBatch) {
-          clearQueuedTasks(appId);
+          clearQueuedTasks(appId, true);
         }
         if (!cancelled) {
           setCancellingIds((prev) => {
@@ -764,7 +917,7 @@ export function App() {
             delete next[appId];
             return next;
           });
-          if (isBatch) {
+          if (isBatch && hasBatchQueued) {
             pushToast(
               "Текущая операция уже выполняется — следующие обновления из очереди запущены не будут",
               "neutral"
@@ -879,6 +1032,7 @@ export function App() {
 
   const handleUpdateSettings = async (next: AppSettings) => {
     const previous = settings;
+    settingsDirtyRef.current = true;
     setSettings(next);
     setSettingsError(null);
     setIsSavingSettings(true);
@@ -896,6 +1050,10 @@ export function App() {
   };
 
   const handleStartSelfUpdate = async () => {
+    if (selfUpdateBusyRef.current) {
+      return;
+    }
+    selfUpdateBusyRef.current = true;
     setSelfUpdateError(null);
     setIsCancellingSelfUpdate(false);
     setSelfUpdateTask({
@@ -909,6 +1067,7 @@ export function App() {
     try {
       await invoke<boolean>("start_self_update");
     } catch (err) {
+      selfUpdateBusyRef.current = false;
       const msg =
         typeof err === "string"
           ? err
@@ -972,10 +1131,7 @@ export function App() {
     try {
       await invoke("open_in_folder", { appId });
     } catch (err) {
-      const msg =
-        typeof err === "string"
-          ? err
-          : "Не удалось открыть папку с загруженным файлом";
+      const failure = extractOpenFolderFailure(err);
       setTaskStates((prev) => ({
         ...prev,
         [appId]: {
@@ -984,12 +1140,12 @@ export function App() {
           totalBytes: null,
           percent: null,
           statusMessage: null,
-          errorMessage: msg,
+          errorMessage: failure.message,
           fallbackTag: null,
           fallbackVersion: null,
         },
       }));
-      if (msg.includes("не найден")) {
+      if (failure.code === "file_missing") {
         setApps((prev) =>
           prev.map((item) =>
             item.id === appId
@@ -998,7 +1154,7 @@ export function App() {
                   download_file_path: null,
                   can_uninstall: false,
                   installed_version: null,
-                  registry_source: null,
+                  is_installed: false,
                   status: "not_installed",
                 }
               : item
@@ -1008,16 +1164,18 @@ export function App() {
     }
   }, []);
 
-  const handleOpenHomepage = useCallback(async (url: string) => {
+  const handleOpenHomepage = useCallback(async (url: string): Promise<boolean> => {
     setGlobalError(null);
     try {
       await invoke("open_external_url", { url });
+      return true;
     } catch (err) {
       setGlobalError(
         typeof err === "string"
           ? err
           : "Не удалось открыть страницу программы в браузере"
       );
+      return false;
     }
   }, []);
 
@@ -1111,7 +1269,8 @@ export function App() {
   const requestTranslation = useCallback(
     async (app: AppStatusDto, sourceMarkdown: string, forceRetry: boolean) => {
       const versionKey = buildNotesVersionKey(app);
-      if (translationInFlightRef.current.has(app.id)) {
+      const inFlightKey = JSON.stringify([app.id, versionKey]);
+      if (translationInFlightRef.current.has(inFlightKey)) {
         return;
       }
 
@@ -1134,7 +1293,7 @@ export function App() {
         return;
       }
 
-      translationInFlightRef.current.add(app.id);
+      translationInFlightRef.current.add(inFlightKey);
       const nextSeq = (translationRequestSeqRef.current[app.id] ?? 0) + 1;
       translationRequestSeqRef.current[app.id] = nextSeq;
 
@@ -1153,7 +1312,10 @@ export function App() {
           versionKey,
           text: sourceMarkdown,
         });
-        if (translationRequestSeqRef.current[app.id] === nextSeq) {
+        const latestApp = appsRef.current.find((item) => item.id === app.id);
+        const versionMatches =
+          !latestApp || buildNotesVersionKey(latestApp) === versionKey;
+        if (translationRequestSeqRef.current[app.id] === nextSeq && versionMatches) {
           setTranslationsById((prev) => ({
             ...prev,
             [app.id]: {
@@ -1165,7 +1327,10 @@ export function App() {
           }));
         }
       } catch (err) {
-        if (translationRequestSeqRef.current[app.id] === nextSeq) {
+        const latestApp = appsRef.current.find((item) => item.id === app.id);
+        const versionMatches =
+          !latestApp || buildNotesVersionKey(latestApp) === versionKey;
+        if (translationRequestSeqRef.current[app.id] === nextSeq && versionMatches) {
           const message =
             typeof err === "string"
               ? err
@@ -1183,7 +1348,7 @@ export function App() {
           }));
         }
       } finally {
-        translationInFlightRef.current.delete(app.id);
+        translationInFlightRef.current.delete(inFlightKey);
       }
     },
     []
@@ -1205,9 +1370,9 @@ export function App() {
 
   const handleOpenInGoogleTranslate = useCallback(
     async (sourceMarkdown: string) => {
-      if (sourceMarkdown.length <= GOOGLE_TRANSLATE_URL_TEXT_LIMIT) {
-        const url = `https://translate.google.com/?sl=auto&tl=ru&text=${encodeURIComponent(sourceMarkdown)}`;
-        await handleOpenHomepage(url);
+      const targetUrl = `https://translate.google.com/?sl=auto&tl=ru&text=${encodeURIComponent(sourceMarkdown)}`;
+      if (targetUrl.length <= GOOGLE_TRANSLATE_URL_LIMIT) {
+        await handleOpenHomepage(targetUrl);
         return;
       }
 
@@ -1219,7 +1384,10 @@ export function App() {
         copied = legacyCopyText(sourceMarkdown);
       }
 
-      await handleOpenHomepage("https://translate.google.com/?sl=auto&tl=ru");
+      const opened = await handleOpenHomepage("https://translate.google.com/?sl=auto&tl=ru");
+      if (!opened) {
+        return;
+      }
       if (copied) {
         pushToast(
           "Текст слишком длинный — скопирован в буфер обмена, просто нажмите Ctrl+V в переводчике",
@@ -1379,7 +1547,10 @@ export function App() {
           delete next[appId];
           return next;
         });
-        pushToast(`${updatedApp.name} успешно удалено!`);
+        const rebootSuffix = updatedApp.reboot_required
+          ? " (требуется перезагрузка)"
+          : "";
+        pushToast(`${updatedApp.name} успешно удалено${rebootSuffix}!`);
       } catch (err) {
         const msg =
           typeof err === "string"
@@ -1400,16 +1571,20 @@ export function App() {
         }));
       } finally {
         queueBusyRef.current = false;
-        setIsQueueRunning(false);
+        if (queueRef.current.length > 0) {
+          void runQueue();
+        } else {
+          setIsQueueRunning(false);
+        }
       }
     },
-    [askUserToCloseProcess, isChecking, isInitialLoading, pushToast]
+    [askUserToCloseProcess, isChecking, isInitialLoading, pushToast, runQueue]
   );
 
   const counts = useMemo(
     () => ({
       all: apps.length,
-      installed: apps.filter((a) => a.status !== "not_installed").length,
+      installed: apps.filter((a) => a.is_installed).length,
       updates: apps.filter((a) => a.status === "update_available").length,
     }),
     [apps]
@@ -1419,7 +1594,7 @@ export function App() {
     const query = searchQuery.trim().toLowerCase();
 
     return apps.filter((app) => {
-      if (activeTab === "installed" && app.status === "not_installed") {
+      if (activeTab === "installed" && !app.is_installed) {
         return false;
       }
       if (activeTab === "updates" && app.status !== "update_available") {
@@ -1561,6 +1736,7 @@ export function App() {
                 type="button"
                 role="tab"
                 id={`tab-${tab.id}`}
+                aria-controls={`tabpanel-${tab.id}`}
                 aria-selected={selected}
                 tabIndex={selected ? 0 : -1}
                 onClick={() => {
@@ -1658,7 +1834,12 @@ export function App() {
           </div>
         )}
 
-        <div role="tabpanel" aria-labelledby={`tab-${activeTab}`} className="space-y-3">
+        <div
+          id={`tabpanel-${activeTab}`}
+          role="tabpanel"
+          aria-labelledby={`tab-${activeTab}`}
+          className="space-y-3"
+        >
           {isInitialLoading ? (
             <div className="rounded-lg border border-[#383838] bg-[#252525] px-4 py-8 text-center text-sm text-[#a6a6a6]">
               Чтение реестра Windows…
@@ -1739,7 +1920,7 @@ export function App() {
         </div>
       </main>
 
-      <ToastStack toasts={toasts} />
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
       <LogViewerModal
         isOpen={isLogModalOpen}

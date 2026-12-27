@@ -46,24 +46,6 @@ pub enum SourceConfig {
         #[serde(default)]
         allowed_hosts: Vec<String>,
     },
-    HttpRedirect {
-        url: String,
-        version_regex: String,
-        #[serde(default)]
-        version_underscore_to_dot: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        download_url_template: Option<String>,
-        #[serde(default)]
-        force_https: bool,
-        #[serde(default)]
-        allow_mirror_redirects: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sha256_url_template: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sha256_regex: Option<String>,
-        #[serde(default)]
-        allowed_hosts: Vec<String>,
-    },
 }
 
 /// Описание отслеживаемой программы из `apps.json`.
@@ -81,6 +63,8 @@ pub struct AppConfig {
     pub process_name: String,
     #[serde(default)]
     pub extra_process_names: Vec<String>,
+    #[serde(default)]
+    pub scoped_process_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     #[serde(default)]
@@ -97,20 +81,54 @@ pub struct AppConfig {
     pub source: Option<SourceConfig>,
 }
 
-impl AppConfig {
-    /// Возвращает все отслеживаемые имена процессов программы (основной и дополнительные) без дублей.
-    pub fn all_process_names(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for raw in std::iter::once(self.process_name.as_str())
-            .chain(self.extra_process_names.iter().map(String::as_str))
-        {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
-                out.push(trimmed.to_string());
-            }
+fn dedup_process_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in names {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
         }
-        out
+    }
+    out
+}
+
+fn clean_trimmed_vec(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn trim_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+impl AppConfig {
+    /// Возвращает все отслеживаемые имена процессов программы (основной, дополнительные и scoped) без дублей.
+    #[cfg(test)]
+    pub fn all_process_names(&self) -> Vec<String> {
+        dedup_process_names(
+            std::iter::once(self.process_name.as_str())
+                .chain(self.extra_process_names.iter().map(String::as_str))
+                .chain(self.scoped_process_names.iter().map(String::as_str)),
+        )
+    }
+
+    /// Возвращает имена процессов, которые проверяются без привязки к каталогу установки.
+    pub fn non_scoped_process_names(&self) -> Vec<String> {
+        dedup_process_names(
+            std::iter::once(self.process_name.as_str())
+                .chain(self.extra_process_names.iter().map(String::as_str)),
+        )
+    }
+
+    /// Возвращает очищенный список имён процессов, требующих проверки пути `exe()`.
+    pub fn scoped_process_names_clean(&self) -> Vec<String> {
+        dedup_process_names(self.scoped_process_names.iter().map(String::as_str))
     }
 
     /// Проверяет, подходит ли `DisplayName` из реестра хотя бы под один шаблон программы.
@@ -128,17 +146,18 @@ impl AppConfig {
         let is_msi = self
             .effective_installer_mask()
             .is_some_and(|mask| mask.trim().to_ascii_lowercase().ends_with(".msi"));
-        if is_msi || !self.silent_args.is_empty() {
+        let has_silent_args = self.silent_args.iter().any(|arg| !arg.trim().is_empty());
+        if is_msi || has_silent_args {
             InstallMode::Silent
         } else {
             InstallMode::Interactive
         }
     }
 
-    /// Возвращает источник программы (явный `source` или legacy-поля `repo` + `installer_mask`).
+    /// Возвращает источник программы (явный `source` или legacy-поля `repo` + `installer_mask`) в trimmed-виде.
     pub fn resolved_source(&self) -> Result<SourceConfig, String> {
         if let Some(source) = &self.source {
-            return Ok(source.clone());
+            return Ok(normalize_source_clone(source));
         }
         let repo = self
             .repo
@@ -149,7 +168,7 @@ impl AppConfig {
         Ok(SourceConfig::Github {
             repo: repo.to_string(),
             installer_mask: self.installer_mask.trim().to_string(),
-            installer_exclude: self.installer_exclude.clone(),
+            installer_exclude: clean_trimmed_vec(&self.installer_exclude),
         })
     }
 
@@ -157,19 +176,12 @@ impl AppConfig {
     pub fn source_label(&self) -> String {
         match self.resolved_source() {
             Ok(SourceConfig::Github { repo, .. }) => repo,
-            Ok(
-                SourceConfig::TextFeed {
-                    url,
-                    allowed_hosts,
-                    ..
-                }
-                | SourceConfig::HttpRedirect {
-                    url,
-                    allowed_hosts,
-                    ..
-                },
-            ) => pick_display_host(&url, &allowed_hosts),
-            Err(_) => self.repo.clone().unwrap_or_default(),
+            Ok(SourceConfig::TextFeed {
+                url,
+                allowed_hosts,
+                ..
+            }) => pick_display_host(&url, &allowed_hosts),
+            Err(_) => self.repo.as_deref().map(str::trim).unwrap_or_default().to_string(),
         }
     }
 
@@ -195,16 +207,66 @@ impl AppConfig {
     }
 
     fn effective_installer_mask(&self) -> Option<&str> {
-        match &self.source {
-            Some(SourceConfig::Github { installer_mask, .. }) => Some(installer_mask.as_str()),
-            Some(SourceConfig::TextFeed { .. } | SourceConfig::HttpRedirect { .. }) => None,
-            None => Some(self.installer_mask.as_str()),
-        }
+        let raw = match &self.source {
+            Some(SourceConfig::Github { installer_mask, .. }) => installer_mask.as_str(),
+            Some(SourceConfig::TextFeed { .. }) => return None,
+            None => self.installer_mask.as_str(),
+        };
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
     }
 }
 
+fn normalize_source_clone(source: &SourceConfig) -> SourceConfig {
+    match source {
+        SourceConfig::Github {
+            repo,
+            installer_mask,
+            installer_exclude,
+        } => SourceConfig::Github {
+            repo: repo.trim().to_string(),
+            installer_mask: installer_mask.trim().to_string(),
+            installer_exclude: clean_trimmed_vec(installer_exclude),
+        },
+        SourceConfig::TextFeed {
+            url,
+            version_regex,
+            version_underscore_to_dot,
+            download_url_regex,
+            download_url_template,
+            force_https,
+            allow_mirror_redirects,
+            sha256_url_template,
+            sha256_regex,
+            allowed_hosts,
+        } => SourceConfig::TextFeed {
+            url: url.trim().to_string(),
+            version_regex: version_regex.trim().to_string(),
+            version_underscore_to_dot: *version_underscore_to_dot,
+            download_url_regex: trim_optional(download_url_regex.clone()),
+            download_url_template: trim_optional(download_url_template.clone()),
+            force_https: *force_https,
+            allow_mirror_redirects: *allow_mirror_redirects,
+            sha256_url_template: trim_optional(sha256_url_template.clone()),
+            sha256_regex: trim_optional(sha256_regex.clone()),
+            allowed_hosts: allowed_hosts
+                .iter()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+        },
+    }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 fn pick_display_host(url: &str, allowed_hosts: &[String]) -> String {
-    let parsed_host = Url::parse(url)
+    let parsed_host = Url::parse(url.trim())
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .unwrap_or_default();
@@ -212,7 +274,7 @@ fn pick_display_host(url: &str, allowed_hosts: &[String]) -> String {
     if let Some(base) = allowed_hosts
         .iter()
         .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| !h.is_empty() && !parsed_host.is_empty() && parsed_host.ends_with(h))
+        .filter(|h| !h.is_empty() && !parsed_host.is_empty() && host_matches_domain(&parsed_host, h))
         .min_by_key(|h| h.len())
     {
         return base.strip_prefix("www.").unwrap_or(&base).to_string();
@@ -225,35 +287,56 @@ fn pick_display_host(url: &str, allowed_hosts: &[String]) -> String {
 }
 
 /// Загружает и проверяет конфигурацию программ из внешнего `apps.json`
-/// (рядом с exe или в каталоге проекта) либо из встроенного fallback.
+/// (в релизе — только рядом с `.exe`; в debug — также из `cwd` и родительского каталога)
+/// с автоматическим fallback на встроенный `EMBEDDED_APPS_JSON` при любой ошибке.
 pub fn load_apps_config() -> Result<Vec<AppConfig>, String> {
-    let (source_label, raw_json) = match read_external_apps_json()? {
-        Some((path, content)) => (format!("внешний файл {}", path.display()), content),
-        None => ("встроенный apps.json".to_string(), EMBEDDED_APPS_JSON.to_string()),
-    };
+    load_apps_from_paths(&candidate_config_paths())
+}
 
-    let apps = parse_and_validate_apps(&raw_json).inspect_err(|err| {
-        logger::log_line(&format!("Ошибка разбора {source_label}: {err}"));
+fn load_apps_from_paths(paths: &[PathBuf]) -> Result<Vec<AppConfig>, String> {
+    match read_external_from_paths(paths) {
+        Ok(Some((path, content))) => {
+            let source_label = format!("внешний файл {}", path.display());
+            match parse_and_validate_apps(&content) {
+                Ok(apps) => {
+                    logger::log_line(&format!(
+                        "Загружен {source_label}: программ в каталоге {}",
+                        apps.len()
+                    ));
+                    return Ok(apps);
+                }
+                Err(err) => {
+                    logger::log_line(&format!(
+                        "Предупреждение: ошибка загрузки {source_label} ({err}); выполняется fallback на встроенный apps.json"
+                    ));
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(io_err) => {
+            logger::log_line(&format!(
+                "Предупреждение: {io_err}; выполняется fallback на встроенный apps.json"
+            ));
+        }
+    }
+
+    let apps = parse_and_validate_apps(EMBEDDED_APPS_JSON).inspect_err(|err| {
+        logger::log_line(&format!("Ошибка разбора встроенного apps.json: {err}"));
     })?;
-
     logger::log_line(&format!(
-        "Загружен {source_label}: программ в каталоге {}",
+        "Загружен встроенный apps.json: программ в каталоге {}",
         apps.len()
     ));
-
     Ok(apps)
 }
 
 /// Находит конфигурацию конкретной программы по её `id`.
 pub fn find_app_config(app_id: &str) -> Result<AppConfig, String> {
+    let target_id = app_id.trim();
     let apps = load_apps_config()?;
     apps.into_iter()
-        .find(|app| app.id == app_id)
-        .ok_or_else(|| format!("Программа с идентификатором \"{app_id}\" не найдена в каталоге"))
-}
-
-fn read_external_apps_json() -> Result<Option<(PathBuf, String)>, String> {
-    read_external_from_paths(&candidate_config_paths())
+        .find(|app| app.id == target_id)
+        .ok_or_else(|| format!("Программа с идентификатором \"{target_id}\" не найдена в каталоге"))
 }
 
 fn read_external_from_paths(paths: &[PathBuf]) -> Result<Option<(PathBuf, String)>, String> {
@@ -271,20 +354,35 @@ fn read_external_from_paths(paths: &[PathBuf]) -> Result<Option<(PathBuf, String
     Ok(None)
 }
 
-fn candidate_config_paths() -> Vec<PathBuf> {
+fn candidate_config_paths_for(
+    exe_dir: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    include_cwd: bool,
+) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(dir) = exe_path.parent() {
-            paths.push(dir.join("apps.json"));
-        }
+    if let Some(dir) = exe_dir {
+        paths.push(dir.join("apps.json"));
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        paths.push(cwd.join("apps.json"));
-        if let Some(parent) = cwd.parent() {
-            paths.push(parent.join("apps.json"));
+    if include_cwd {
+        if let Some(dir) = cwd {
+            paths.push(dir.join("apps.json"));
+            if let Some(parent) = dir.parent() {
+                paths.push(parent.join("apps.json"));
+            }
         }
     }
     paths
+}
+
+fn candidate_config_paths() -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    #[cfg(debug_assertions)]
+    let cwd = std::env::current_dir().ok();
+    #[cfg(not(debug_assertions))]
+    let cwd = None;
+    candidate_config_paths_for(exe_dir, cwd, cfg!(debug_assertions))
 }
 
 fn parse_and_validate_apps(raw_json: &str) -> Result<Vec<AppConfig>, String> {
@@ -315,19 +413,32 @@ fn validate_and_normalize_app(
     if !seen_ids.insert(app.id.clone()) {
         return Err(format!("Дублирующийся идентификатор \"{}\" в apps.json", app.id));
     }
-    if app.name.trim().is_empty() {
+    app.name = app.name.trim().to_string();
+    if app.name.is_empty() {
         return Err(format!("В записи \"{}\" не указано название", app.id));
     }
-    if app.category.trim().is_empty() {
+    app.category = app.category.trim().to_string();
+    if app.category.is_empty() {
         return Err(format!("В записи \"{}\" не указана категория", app.id));
     }
-    if app.description.trim().is_empty() {
+    app.description = app.description.trim().to_string();
+    if app.description.is_empty() {
         return Err(format!("В записи \"{}\" не указано описание", app.id));
     }
 
+    app.process_name = app.process_name.trim().to_string();
+    app.extra_process_names =
+        dedup_process_names(app.extra_process_names.iter().map(String::as_str));
+    app.scoped_process_names =
+        dedup_process_names(app.scoped_process_names.iter().map(String::as_str));
+    app.repo = trim_optional(app.repo.take());
+    app.installer_mask = app.installer_mask.trim().to_string();
+    app.installer_exclude = clean_trimmed_vec(&app.installer_exclude);
+    app.silent_args = clean_trimmed_vec(&app.silent_args);
+
     normalize_registry_patterns(app)?;
     let mode = app.effective_install_mode();
-    if mode != InstallMode::Download && app.process_name.trim().is_empty() {
+    if mode != InstallMode::Download && app.process_name.is_empty() {
         return Err(format!("В записи \"{}\" не указано имя процесса", app.id));
     }
 
@@ -361,18 +472,21 @@ fn validate_homepage_url(app: &mut AppConfig) -> Result<(), String> {
 }
 
 fn normalize_registry_patterns(app: &mut AppConfig) -> Result<(), String> {
-    let mut normalized_patterns: Vec<String> = app
-        .registry_patterns
-        .iter()
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    if let Some(single) = app.registry_pattern.as_deref() {
-        let trimmed = single.trim();
-        if !trimmed.is_empty() && !normalized_patterns.iter().any(|p| p == trimmed) {
+    let mut normalized_patterns = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in &app.registry_patterns {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
             normalized_patterns.push(trimmed.to_string());
         }
     }
+    let normalized_single = trim_optional(app.registry_pattern.take());
+    if let Some(ref single) = normalized_single {
+        if seen.insert(single.to_lowercase()) {
+            normalized_patterns.push(single.clone());
+        }
+    }
+    app.registry_pattern = normalized_single;
     if app.effective_install_mode() != InstallMode::Download && normalized_patterns.is_empty() {
         return Err(format!(
             "В записи \"{}\" не указаны шаблоны поиска в реестре",
@@ -389,15 +503,18 @@ fn validate_source(app: &mut AppConfig) -> Result<(), String> {
         SourceConfig::Github {
             repo,
             installer_mask,
-            ..
+            installer_exclude,
         } => {
+            *repo = repo.trim().to_string();
+            *installer_mask = installer_mask.trim().to_string();
+            *installer_exclude = clean_trimmed_vec(installer_exclude);
             if !is_valid_repo(repo) {
                 return Err(format!(
                     "В записи \"{}\" некорректный формат repo (ожидается owner/repo): \"{repo}\"",
                     app.id
                 ));
             }
-            if installer_mask.trim().is_empty() {
+            if installer_mask.is_empty() {
                 return Err(format!(
                     "В записи \"{}\" не указана маска установщика",
                     app.id
@@ -415,6 +532,12 @@ fn validate_source(app: &mut AppConfig) -> Result<(), String> {
             allowed_hosts,
             ..
         } => {
+            *url = url.trim().to_string();
+            *version_regex = version_regex.trim().to_string();
+            *download_url_regex = trim_optional(download_url_regex.take());
+            *download_url_template = trim_optional(download_url_template.take());
+            *sha256_url_template = trim_optional(sha256_url_template.take());
+            *sha256_regex = trim_optional(sha256_regex.take());
             validate_http_feed_source(
                 &app.id,
                 url,
@@ -426,39 +549,6 @@ fn validate_source(app: &mut AppConfig) -> Result<(), String> {
                 sha256_regex.as_deref(),
                 allowed_hosts,
             )?;
-        }
-        SourceConfig::HttpRedirect {
-            url,
-            version_regex,
-            download_url_template,
-            allow_mirror_redirects,
-            sha256_url_template,
-            sha256_regex,
-            allowed_hosts,
-            ..
-        } => {
-            validate_http_feed_source(
-                &app.id,
-                url,
-                version_regex,
-                None,
-                download_url_template.as_deref(),
-                *allow_mirror_redirects,
-                sha256_url_template.as_deref(),
-                sha256_regex.as_deref(),
-                allowed_hosts,
-            )?;
-            if download_url_template
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                return Err(format!(
-                    "В записи \"{}\" для источника http_redirect требуется download_url_template",
-                    app.id
-                ));
-            }
         }
     }
 
@@ -480,18 +570,21 @@ fn validate_http_feed_source(
     sha256_regex: Option<&str>,
     allowed_hosts: &mut Vec<String>,
 ) -> Result<(), String> {
-    let normalized_hosts: Vec<String> = allowed_hosts
-        .iter()
-        .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
-        .collect();
+    let mut normalized_hosts = Vec::new();
+    let mut seen_hosts = HashSet::new();
+    for raw in allowed_hosts.iter() {
+        let host = raw.trim().to_ascii_lowercase();
+        if !host.is_empty() && seen_hosts.insert(host.clone()) {
+            normalized_hosts.push(host);
+        }
+    }
     if normalized_hosts.is_empty() {
         return Err(format!(
             "В записи \"{app_id}\" не указаны allowed_hosts для внешнего источника"
         ));
     }
     for host in &normalized_hosts {
-        if host.contains('/') || host.contains(char::is_whitespace) {
+        if !is_valid_allowed_host(host) {
             return Err(format!(
                 "В записи \"{app_id}\" некорректный домен в allowed_hosts: \"{host}\""
             ));
@@ -596,15 +689,37 @@ pub fn is_allowed_https_url(parsed: &Url, allowed_hosts: &[String]) -> bool {
     allowed_hosts.iter().any(|allowed| host_lower == *allowed)
 }
 
+fn is_valid_allowed_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | ':' | '?' | '#' | '\\' | '@'))
+    {
+        return false;
+    }
+    host.split('.').all(|label| !label.is_empty())
+}
+
+fn is_valid_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && !seg.starts_with('.')
+        && !seg.ends_with('.')
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 fn is_valid_repo(repo: &str) -> bool {
     let trimmed = repo.trim();
     let mut parts = trimmed.split('/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(owner), Some(name), None) => {
-            !owner.is_empty()
-                && !name.is_empty()
-                && !owner.contains(char::is_whitespace)
-                && !name.contains(char::is_whitespace)
+            is_valid_repo_segment(owner) && is_valid_repo_segment(name)
         }
         _ => false,
     }
@@ -698,6 +813,7 @@ mod tests {
         assert_eq!(download_count, 2);
 
         for app in &apps {
+            assert!(app.install_mode.is_some(), "missing explicit install_mode for {}", app.id);
             assert!(!app.category.trim().is_empty());
             assert!(!app.description.trim().is_empty());
             assert!(!app.source_label().is_empty());
@@ -915,8 +1031,10 @@ mod tests {
             "npp.*.Installer.x64.exe",
             "npp.8.9.9.1.Installer.x64.exe.sig"
         ));
-        assert!(wildcard_match("Playnite*.exe", "Playnite1066.exe"));
-        assert!(!wildcard_match("Playnite*.exe", "1065to1066.exe"));
+        assert!(wildcard_match("Playnite[0-9]*.exe", "Playnite1066.exe"));
+        assert!(!wildcard_match("Playnite[0-9]*.exe", "Playnite.exe"));
+        assert!(!wildcard_match("Playnite[0-9]*.exe", "PlayniteSetup.exe"));
+        assert!(!wildcard_match("Playnite[0-9]*.exe", "1065to1066.exe"));
         assert!(wildcard_match(
             "LocalSend-[0-9]*-windows-x86-64.exe",
             "LocalSend-1.19.0-windows-x86-64.exe"
@@ -966,13 +1084,242 @@ mod tests {
             .find(|a| a.id == "git")
             .ok_or_else(|| "Git entry missing".to_string())?;
         assert_eq!(
+            git.non_scoped_process_names(),
+            vec![
+                "git.exe".to_string(),
+                "git-bash.exe".to_string(),
+                "git-credential-manager.exe".to_string(),
+            ]
+        );
+        assert_eq!(
+            git.scoped_process_names_clean(),
+            vec![
+                "bash.exe".to_string(),
+                "mintty.exe".to_string(),
+                "ssh-agent.exe".to_string(),
+                "gpg-agent.exe".to_string(),
+            ]
+        );
+        assert_eq!(
             git.all_process_names(),
             vec![
                 "git.exe".to_string(),
+                "git-bash.exe".to_string(),
+                "git-credential-manager.exe".to_string(),
                 "bash.exe".to_string(),
-                "mintty.exe".to_string()
+                "mintty.exe".to_string(),
+                "ssh-agent.exe".to_string(),
+                "gpg-agent.exe".to_string(),
             ]
         );
+        assert!(git.silent_args.iter().any(|arg| arg == "/CLOSEAPPLICATIONS"));
+
+        let seven_zip = apps
+            .iter()
+            .find(|a| a.id == "7zip")
+            .ok_or_else(|| "7zip entry missing".to_string())?;
+        assert_eq!(
+            seven_zip.non_scoped_process_names(),
+            vec!["7zFM.exe".to_string(), "7zG.exe".to_string()]
+        );
+        assert_eq!(
+            seven_zip.scoped_process_names_clean(),
+            vec!["7z.exe".to_string()]
+        );
         Ok(())
+    }
+
+    #[test]
+    fn candidate_config_paths_excludes_cwd_outside_debug_mode() {
+        let exe_dir = PathBuf::from(r"C:\Program Files\Obnovshik");
+        let cwd = PathBuf::from(r"C:\Projects\Obnovshik\src-tauri");
+
+        let release_paths =
+            candidate_config_paths_for(Some(exe_dir.clone()), Some(cwd.clone()), false);
+        assert_eq!(release_paths, vec![exe_dir.join("apps.json")]);
+
+        let debug_paths = candidate_config_paths_for(Some(exe_dir.clone()), Some(cwd.clone()), true);
+        assert_eq!(
+            debug_paths,
+            vec![
+                exe_dir.join("apps.json"),
+                cwd.join("apps.json"),
+                PathBuf::from(r"C:\Projects\Obnovshik\apps.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_embedded_on_corrupt_invalid_and_io_error_external_config() -> Result<(), String>
+    {
+        let base_dir = std::env::temp_dir().join(format!(
+            "obnovshik-cfg-fallback-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
+        let file_path = base_dir.join("apps.json");
+
+        // 1. Повреждённый JSON
+        std::fs::write(&file_path, "{ invalid json").map_err(|e| e.to_string())?;
+        let from_corrupt = load_apps_from_paths(&[file_path.clone()])?;
+        assert_eq!(from_corrupt.len(), 23);
+
+        // 2. Валидный JSON, не проходящий валидацию каталога (пустой массив)
+        std::fs::write(&file_path, "[]").map_err(|e| e.to_string())?;
+        let from_invalid = load_apps_from_paths(&[file_path.clone()])?;
+        assert_eq!(from_invalid.len(), 23);
+
+        // 3. Ошибка чтения UTF-8 (IO-ошибка при read_to_string)
+        std::fs::write(&file_path, [0xFFu8, 0xFEu8, 0xFDu8]).map_err(|e| e.to_string())?;
+        let from_io_err = load_apps_from_paths(&[file_path.clone()])?;
+        assert_eq!(from_io_err.len(), 23);
+
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&base_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pick_display_host_enforces_dot_boundary() {
+        let allowed = vec!["videolan.org".to_string()];
+        assert_eq!(
+            pick_display_host("https://update.myvideolan.org/vlc/status", &allowed),
+            "update.myvideolan.org"
+        );
+        assert_eq!(
+            pick_display_host("https://update.videolan.org/vlc/status", &allowed),
+            "videolan.org"
+        );
+        assert_eq!(
+            pick_display_host("https://videolan.org/vlc/", &allowed),
+            "videolan.org"
+        );
+    }
+
+    #[test]
+    fn validates_github_repo_segments_strictly() {
+        assert!(is_valid_repo("Rem0o/FanControl.Releases"));
+        assert!(is_valid_repo("notepad-plus-plus/notepad-plus-plus"));
+        for bad in [
+            "owner/../repo",
+            "../repo",
+            "owner/.",
+            "owner/..",
+            "owner/repo?x=1",
+            "owner/repo#frag",
+            "owner/repo\\x",
+            "owner/repo%20",
+            "owner/repo:1",
+            "owner@host/repo",
+            "owner/repo&a=1",
+            ".owner/repo",
+            "owner/repo.",
+            "owner/re..po",
+            "owner/repo/extra",
+            "owner",
+        ] {
+            assert!(!is_valid_repo(bad), "expected invalid repo: {bad}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_allowed_hosts() {
+        let base_json = r#"[
+          {
+            "id": "feed",
+            "name": "Feed",
+            "category": "Утилиты",
+            "description": "Описание",
+            "registry_patterns": ["Feed*"],
+            "process_name": "feed.exe",
+            "install_mode": "silent",
+            "silent_args": ["/S"],
+            "source": {
+              "type": "text_feed",
+              "url": "https://example.com/status",
+              "version_regex": "^([0-9.]+)",
+              "download_url_template": "https://example.com/app-{version}.exe",
+              "allowed_hosts": ["example.com", "__BAD_HOST__"]
+            }
+          }
+        ]"#;
+        for bad_host in [
+            "example.com:443",
+            "example..com",
+            ".example.com",
+            "example.com.",
+            "example.com?a=1",
+            "example.com#frag",
+            "example.com\\\\sub",
+            "user@example.com",
+            "example.com/path",
+        ] {
+            let candidate = base_json.replace("__BAD_HOST__", bad_host);
+            assert!(
+                parse_and_validate_apps(&candidate).is_err(),
+                "expected invalid host rejection for {bad_host}"
+            );
+        }
+    }
+
+    #[test]
+    fn trims_fields_cleans_empties_and_dedups_registry_patterns() -> Result<(), String> {
+        let json = r#"[
+          {
+            "id": "  demo-trim  ",
+            "name": "  Demo Trim  ",
+            "category": "  Утилиты  ",
+            "description": "  Описание  ",
+            "registry_patterns": ["  Demo*  ", "", "   ", "demo*"],
+            "registry_pattern": "  DEMO*  ",
+            "process_name": "  demo.exe  ",
+            "extra_process_names": ["  helper.exe  ", "", "HELPER.EXE", "   "],
+            "scoped_process_names": ["  agent.exe  ", " ", "Agent.exe"],
+            "repo": "  owner/demo  ",
+            "installer_mask": "  demo-*.exe  ",
+            "installer_exclude": ["  *.sig  ", "", "   "],
+            "silent_args": ["  /S  ", "", "   "],
+            "install_mode": "silent"
+          }
+        ]"#;
+        let apps = parse_and_validate_apps(json)?;
+        let app = &apps[0];
+        assert_eq!(app.id, "demo-trim");
+        assert_eq!(app.name, "Demo Trim");
+        assert_eq!(app.category, "Утилиты");
+        assert_eq!(app.description, "Описание");
+        assert_eq!(app.registry_patterns, vec!["Demo*".to_string()]);
+        assert_eq!(app.registry_pattern.as_deref(), Some("DEMO*"));
+        assert_eq!(app.process_name, "demo.exe");
+        assert_eq!(app.extra_process_names, vec!["helper.exe".to_string()]);
+        assert_eq!(app.scoped_process_names, vec!["agent.exe".to_string()]);
+        assert_eq!(app.repo.as_deref(), Some("owner/demo"));
+        assert_eq!(app.installer_mask, "demo-*.exe");
+        assert_eq!(app.installer_exclude, vec!["*.sig".to_string()]);
+        assert_eq!(app.silent_args, vec!["/S".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn effective_install_mode_ignores_blank_silent_args() {
+        let app = AppConfig {
+            id: "blank-args".to_string(),
+            name: "Blank".to_string(),
+            category: "Утилиты".to_string(),
+            description: "Описание".to_string(),
+            registry_patterns: vec!["Blank*".to_string()],
+            registry_pattern: None,
+            process_name: "blank.exe".to_string(),
+            extra_process_names: vec![],
+            scoped_process_names: vec![],
+            repo: Some("owner/blank".to_string()),
+            installer_mask: "blank-*.exe".to_string(),
+            installer_exclude: vec![],
+            silent_args: vec!["   ".to_string(), String::new()],
+            install_mode: None,
+            homepage_url: None,
+            source: None,
+        };
+        assert_eq!(app.effective_install_mode(), InstallMode::Interactive);
     }
 }

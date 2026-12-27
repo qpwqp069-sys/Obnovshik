@@ -1,6 +1,6 @@
 ﻿#define MyAppName "Обновщик"
 #define MyAppDirName "Obnovshik"
-#define MyAppVersion "1.5.0"
+#define MyAppVersion "1.5.1"
 #define MyAppPublisher "Obnovshik"
 #define MyAppExeName "obnovshik.exe"
 
@@ -9,6 +9,8 @@ AppId={{8E4D9C2A-6F3B-4B71-9E12-5C8A1D7F30B2}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppDirName}
 UsePreviousAppDir=no
@@ -102,9 +104,9 @@ begin
         end;
       IDNO:
         Result := True;
-        IDCANCEL:
-          Result := False;
-      end;
+      IDCANCEL:
+        Result := False;
+    end;
   end;
 end;
 

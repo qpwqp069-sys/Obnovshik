@@ -8,16 +8,17 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering as AtomicOrdering},
+    atomic::{AtomicU64, Ordering as AtomicOrdering},
     Arc, Mutex as StdMutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
-use url::Url;
+use url::{Host, Url};
 
 const MAX_REPO_REDIRECTS: usize = 2;
 const MAX_DOWNLOAD_REDIRECTS: usize = 6;
@@ -25,6 +26,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
+pub(crate) const MAX_TEXT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Этап установки/обновления/скачивания для событий прогресса на фронтенд.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -73,14 +76,20 @@ pub const SELF_UPDATE_CANCEL_KEY: &str = "__self_update__";
 struct CancelEntry {
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<bool>,
-    identity: Arc<()>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct CancelRegistryState {
+    shutting_down: bool,
+    next_generation: u64,
+    entries: HashMap<String, CancelEntry>,
 }
 
 /// Реестр токенов отмены для активных загрузок (обычных программ и самообновления).
 #[derive(Default)]
 pub struct DownloadCancelRegistry {
-    entries: Arc<StdMutex<HashMap<String, CancelEntry>>>,
-    shutting_down: AtomicBool,
+    state: Arc<StdMutex<CancelRegistryState>>,
 }
 
 impl DownloadCancelRegistry {
@@ -90,44 +99,60 @@ impl DownloadCancelRegistry {
 
     /// Регистрирует активное скачивание под ключом `key` и возвращает RAII-регистрацию с каналом отмены.
     pub fn register(&self, key: &str) -> DownloadCancelRegistration {
-        let initial = self.shutting_down.load(AtomicOrdering::SeqCst);
-        let (cancel_tx, rx) = watch::channel(initial);
-        let (done_tx, done_rx) = watch::channel(false);
-        let identity = Arc::new(());
+        let (rx, done_tx, generation, previous_tx) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let initial = guard.shutting_down;
+            let (cancel_tx, rx) = watch::channel(initial);
+            let (done_tx, done_rx) = watch::channel(false);
+            guard.next_generation = guard.next_generation.wrapping_add(1);
+            let generation = guard.next_generation;
+            let prev = guard
+                .entries
+                .insert(
+                    key.to_string(),
+                    CancelEntry {
+                        cancel_tx,
+                        done_rx,
+                        generation,
+                    },
+                )
+                .map(|entry| entry.cancel_tx);
+            (rx, done_tx, generation, prev)
+        };
 
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.insert(
-                key.to_string(),
-                CancelEntry {
-                    cancel_tx,
-                    done_rx,
-                    identity: Arc::clone(&identity),
-                },
-            );
+        if let Some(old_tx) = previous_tx {
+            let _ = old_tx.send(true);
         }
 
         DownloadCancelRegistration {
-            entries: Arc::clone(&self.entries),
+            state: Arc::clone(&self.state),
             key: key.to_string(),
             rx,
             done_tx,
-            identity,
+            generation,
         }
     }
 
     /// Переводит реестр в режим завершения работы, отменяет все активные загрузки и ждёт очистки временных файлов.
     pub async fn shutdown_and_cancel_all(&self, timeout: Duration) {
-        self.shutting_down.store(true, AtomicOrdering::SeqCst);
-        self.cancel_all_and_wait(timeout).await;
+        let items = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutting_down = true;
+            guard
+                .entries
+                .values()
+                .map(|entry| (entry.cancel_tx.clone(), entry.done_rx.clone()))
+                .collect::<Vec<_>>()
+        };
+        Self::cancel_items_and_wait(items, timeout).await;
     }
 
     /// Инициирует отмену скачивания для указанного `key`; возвращает `true`, если активная загрузка найдена.
     pub fn cancel(&self, key: &str) -> bool {
-        let tx = self
-            .entries
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(key).map(|entry| entry.cancel_tx.clone()));
+        let tx = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.entries.get(key).map(|entry| entry.cancel_tx.clone())
+        };
         if let Some(sender) = tx {
             let _ = sender.send(true);
             true
@@ -138,17 +163,21 @@ impl DownloadCancelRegistry {
 
     /// Инициирует отмену всех активных загрузок и ожидает закрытия дескрипторов и удаления `.part`/временных файлов.
     pub async fn cancel_all_and_wait(&self, timeout: Duration) {
-        let items: Vec<(watch::Sender<bool>, watch::Receiver<bool>)> = self
-            .entries
-            .lock()
-            .map(|guard| {
-                guard
-                    .values()
-                    .map(|entry| (entry.cancel_tx.clone(), entry.done_rx.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let items = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entries
+                .values()
+                .map(|entry| (entry.cancel_tx.clone(), entry.done_rx.clone()))
+                .collect::<Vec<_>>()
+        };
+        Self::cancel_items_and_wait(items, timeout).await;
+    }
 
+    async fn cancel_items_and_wait(
+        items: Vec<(watch::Sender<bool>, watch::Receiver<bool>)>,
+        timeout: Duration,
+    ) {
         for (cancel_tx, _) in &items {
             let _ = cancel_tx.send(true);
         }
@@ -165,21 +194,23 @@ impl DownloadCancelRegistry {
 
 /// RAII-обёртка активной регистрации скачивания; при Drop освобождает запись и уведомляет ожидающих завершения.
 pub struct DownloadCancelRegistration {
-    entries: Arc<StdMutex<HashMap<String, CancelEntry>>>,
+    state: Arc<StdMutex<CancelRegistryState>>,
     key: String,
     pub rx: watch::Receiver<bool>,
     done_tx: watch::Sender<bool>,
-    identity: Arc<()>,
+    generation: u64,
 }
 
 impl Drop for DownloadCancelRegistration {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.entries.lock() {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard
+                .entries
                 .get(&self.key)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.identity, &self.identity))
+                .is_some_and(|entry| entry.generation == self.generation)
             {
-                guard.remove(&self.key);
+                guard.entries.remove(&self.key);
             }
         }
         let _ = self.done_tx.send(true);
@@ -192,7 +223,7 @@ async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
             return;
         }
         if rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
+            return;
         }
     }
 }
@@ -331,9 +362,15 @@ pub fn create_download_client() -> Result<Client, String> {
         .map_err(|err| format!("Не удалось инициализировать клиент скачивания: {err}"))
 }
 
-/// Проверяет, что URL использует HTTPS и ведет на официальный домен GitHub.
+/// Проверяет, что URL использует HTTPS на стандартном порту без userinfo и ведет на официальный домен GitHub.
 pub fn is_official_github_url(parsed: &Url, allow_cdn: bool) -> bool {
     if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if parsed.port().is_some_and(|port| port != 443) {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -344,11 +381,107 @@ pub fn is_official_github_url(parsed: &Url, allow_cdn: bool) -> bool {
         return true;
     }
     if allow_cdn
-        && (host_lower == "githubusercontent.com" || host_lower.ends_with(".githubusercontent.com"))
+        && matches!(
+            host_lower.as_str(),
+            "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+                | "github-releases.githubusercontent.com"
+        )
     {
         return true;
     }
     false
+}
+
+/// Возвращает `true`, если IP-адрес относится к loopback, link-local, unspecified,
+/// broadcast или приватной сети (включая IPv4-mapped IPv6).
+pub fn is_disallowed_redirect_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_redirect_ip(IpAddr::V4(mapped_v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local (private)
+        }
+    }
+}
+
+/// Возвращает `true`, если хост URL запрещён для редиректа (локальный, приватный IP или `.local`/`.localhost`).
+pub fn is_disallowed_redirect_host(url: &Url) -> bool {
+    match url.host() {
+        None => true,
+        Some(Host::Ipv4(v4)) => is_disallowed_redirect_ip(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => is_disallowed_redirect_ip(IpAddr::V6(v6)),
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+            {
+                return true;
+            }
+            lower.parse::<IpAddr>().is_ok_and(is_disallowed_redirect_ip)
+        }
+    }
+}
+
+/// Читает тело текстового HTTP-ответа потоково с ограничением размера `max_bytes` и таймаутом.
+pub(crate) async fn read_text_limited(
+    mut response: Response,
+    max_bytes: usize,
+    read_timeout: Duration,
+    context: &str,
+    suggest_vpn_on_timeout: bool,
+) -> Result<String, String> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "Ответ сервера {context} превышает допустимый размер ({len} байт, лимит {max_bytes} байт)"
+            ));
+        }
+    }
+
+    let read_fut = async {
+        let initial_cap = response
+            .content_length()
+            .and_then(|l| usize::try_from(l).ok())
+            .unwrap_or(0)
+            .min(max_bytes)
+            .min(64 * 1024);
+        let mut buf = Vec::with_capacity(initial_cap);
+
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| format_reqwest_error(context, &err, suggest_vpn_on_timeout))?
+        {
+            if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+                return Err(format!(
+                    "Ответ сервера {context} превышает допустимый размер (лимит {max_bytes} байт)"
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    };
+
+    tokio::time::timeout(read_timeout, read_fut)
+        .await
+        .map_err(|_| timeout_error_message(context, suggest_vpn_on_timeout))?
 }
 
 /// Получает тег последнего релиза на GitHub через HEAD-запрос к `/releases/latest`
@@ -376,31 +509,26 @@ pub async fn fetch_latest_tag(client: &Client, repo: &str) -> Result<String, Str
             .get(LOCATION)
             .ok_or_else(|| format!("В ответе GitHub для {repo} отсутствует заголовок Location"))?
             .to_str()
-            .map_err(|_| format!("Некорректная кодировка заголовка Location для {repo}"))?;
+            .map_err(|_| format!("Некорректная кодировка заголовка Location для {repo}"))?
+            .trim();
 
-        if location.contains("/releases/tag/") {
-            return extract_tag_from_location(location, repo);
+        let base = Url::parse(&url)
+            .map_err(|err| format!("Некорректный адрес запроса релиза для {repo}: {err}"))?;
+        let parsed = base.join(location).map_err(|err| {
+            format!("Некорректный URL перенаправления для {repo}: {err}")
+        })?;
+        if !is_official_github_url(&parsed, false) {
+            return Err(format!(
+                "Перенаправление для {repo} ведет на сторонний домен: {parsed}"
+            ));
         }
 
-        if location.ends_with("/releases/latest") {
-            let next_url = if location.starts_with("https://") {
-                location.to_string()
-            } else if location.starts_with('/') {
-                format!("https://github.com{location}")
-            } else {
-                return Err(format!(
-                    "Неподдерживаемый адрес перенаправления для {repo}: {location}"
-                ));
-            };
-            let parsed = Url::parse(&next_url).map_err(|err| {
-                format!("Некорректный URL перенаправления для {repo}: {err}")
-            })?;
-            if !is_official_github_url(&parsed, false) {
-                return Err(format!(
-                    "Перенаправление для {repo} ведет на сторонний домен: {next_url}"
-                ));
-            }
-            url = next_url;
+        if parsed.path().contains("/releases/tag/") {
+            return extract_tag_from_location(parsed.as_str(), repo);
+        }
+
+        if parsed.path().trim_end_matches('/').ends_with("/releases/latest") {
+            url = parsed.to_string();
             continue;
         }
 
@@ -414,19 +542,22 @@ pub async fn fetch_latest_tag(client: &Client, repo: &str) -> Result<String, Str
     ))
 }
 
-/// Извлекает тег релиза из URL вида `https://github.com/{owner}/{repo}/releases/tag/{tag}`.
+/// Извлекает тег релиза из URL вида `https://github.com/{owner}/{repo}/releases/tag/{tag}`
+/// и декодирует percent-encoding (например, `%2B` → `+`, `%20` → пробел).
 pub fn extract_tag_from_location(location: &str, repo: &str) -> Result<String, String> {
     let (_, raw_tail) = location.split_once("/releases/tag/").ok_or_else(|| {
         format!("Не удалось извлечь тег релиза из Location для {repo}: {location}")
     })?;
 
-    let clean_tag = raw_tail
+    let raw_segment = raw_tail
         .split(['?', '#'])
         .next()
         .unwrap_or("")
         .trim_end_matches('/')
         .trim();
 
+    let decoded = percent_decode_str(raw_segment);
+    let clean_tag = decoded.trim();
     if clean_tag.is_empty() {
         return Err(format!("Пустой тег релиза в заголовке Location для {repo}"));
     }
@@ -444,31 +575,31 @@ pub async fn fetch_installer_url_checked(
     installer_exclude: &[String],
     app_name: &str,
 ) -> Result<(String, String), AssetFetchError> {
-    let assets_url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
+    let encoded_tag = encode_url_path_segment(tag);
+    let assets_url = format!("https://github.com/{repo}/releases/expanded_assets/{encoded_tag}");
+    let ctx = format!("при получении списка файлов релиза {tag} для «{app_name}»");
     let response = send_get_checked_raw(
         client,
         &assets_url,
         &RedirectPolicy::GithubOnly,
-        &format!("при получении списка файлов релиза {tag} ({repo})"),
+        &ctx,
         false,
         Some(METADATA_TIMEOUT),
         &[],
+        false,
     )
     .await
     .map_err(FetchHttpError::into_asset_fetch_error)?;
 
-    let html = tokio::time::timeout(METADATA_TIMEOUT, response.text())
-        .await
-        .map_err(|_| {
-            AssetFetchError::Other(format!(
-                "Превышено время чтения списка файлов релиза {tag} для «{app_name}»"
-            ))
-        })?
-        .map_err(|err| {
-            AssetFetchError::Other(format!(
-                "Не удалось прочитать список файлов релиза {tag}: {err}"
-            ))
-        })?;
+    let html = read_text_limited(
+        response,
+        MAX_TEXT_RESPONSE_BYTES,
+        METADATA_TIMEOUT,
+        &ctx,
+        false,
+    )
+    .await
+    .map_err(AssetFetchError::Other)?;
 
     extract_installer_url_from_html(&html, installer_mask, installer_exclude, app_name, tag)
         .map_err(AssetFetchError::NotFound)
@@ -585,6 +716,7 @@ pub async fn fetch_github_release_notes(
             false,
             Some(METADATA_TIMEOUT),
             &api_headers,
+            false,
         )
         .await
         {
@@ -599,6 +731,7 @@ pub async fn fetch_github_release_notes(
                     false,
                     Some(METADATA_TIMEOUT),
                     &api_headers,
+                    false,
                 )
                 .await
                 .map_err(|e| map_github_http_error(e, app_name))?;
@@ -616,18 +749,21 @@ pub async fn fetch_github_release_notes(
             false,
             Some(METADATA_TIMEOUT),
             &api_headers,
+            false,
         )
         .await
         .map_err(|e| map_github_http_error(e, app_name))?;
         (resp, String::new(), None)
     };
 
-    let raw_json = tokio::time::timeout(METADATA_TIMEOUT, response.text())
-        .await
-        .map_err(|_| {
-            format!("Превышено время чтения описания релиза для «{app_name}»")
-        })?
-        .map_err(|err| format!("Не удалось прочитать ответ GitHub API для «{app_name}»: {err}"))?;
+    let raw_json = read_text_limited(
+        response,
+        MAX_TEXT_RESPONSE_BYTES,
+        METADATA_TIMEOUT,
+        &format!("при чтении описания релиза для «{app_name}»"),
+        false,
+    )
+    .await?;
 
     let (resolved_tag, body, html_url) =
         parse_github_release_notes_json(&raw_json, repo, &used_tag, app_name)?;
@@ -707,7 +843,7 @@ pub fn parse_github_release_notes_json(
     Ok((resolved_tag, body, html_url))
 }
 
-/// Запрашивает последние 10 релизов через GitHub API и ищет первый предыдущий стабильный релиз
+/// Запрашивает последние 30 релизов через GitHub API и ищет первый предыдущий стабильный релиз
 /// (без `draft`/`prerelease`), содержащий файл по `installer_mask`/`installer_exclude`.
 pub async fn resolve_github_fallback_release(
     client: &Client,
@@ -718,13 +854,13 @@ pub async fn resolve_github_fallback_release(
     app_name: &str,
     installed_version: Option<&str>,
 ) -> Result<FallbackDecision, String> {
-    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=30");
     let api_headers = [
         ("Accept", "application/vnd.github+json"),
         ("X-GitHub-Api-Version", "2022-11-28"),
     ];
 
-    let response = send_get_checked_with_headers(
+    let response = send_get_checked_raw(
         client,
         &api_url,
         &RedirectPolicy::GithubOnly,
@@ -732,15 +868,19 @@ pub async fn resolve_github_fallback_release(
         false,
         Some(METADATA_TIMEOUT),
         &api_headers,
+        false,
+    )
+    .await
+    .map_err(|err| map_github_http_error(err, app_name))?;
+
+    let raw_json = read_text_limited(
+        response,
+        MAX_TEXT_RESPONSE_BYTES,
+        METADATA_TIMEOUT,
+        &format!("при чтении списка релизов GitHub API для «{app_name}»"),
+        false,
     )
     .await?;
-
-    let raw_json = tokio::time::timeout(METADATA_TIMEOUT, response.text())
-        .await
-        .map_err(|_| {
-            format!("Превышено время чтения списка релизов GitHub API для «{app_name}»")
-        })?
-        .map_err(|err| format!("Не удалось прочитать список релизов GitHub API: {err}"))?;
 
     let Some(candidate) = find_fallback_release_from_json(
         &raw_json,
@@ -868,13 +1008,22 @@ pub fn find_fallback_release_from_json(
 }
 
 pub fn is_same_release_tag(a: &str, b: &str) -> bool {
-    let ca = a.trim();
-    let cb = b.trim();
+    let decoded_a = percent_decode_str(a.trim());
+    let decoded_b = percent_decode_str(b.trim());
+    let ca = decoded_a.trim();
+    let cb = decoded_b.trim();
     if ca.is_empty() || cb.is_empty() {
         return false;
     }
     if ca.eq_ignore_ascii_case(cb) {
         return true;
+    }
+    let meta_a = ca.split_once('+').map(|(_, meta)| meta.trim());
+    let meta_b = cb.split_once('+').map(|(_, meta)| meta.trim());
+    if meta_a.is_some() || meta_b.is_some() {
+        if !meta_a.unwrap_or("").eq_ignore_ascii_case(meta_b.unwrap_or("")) {
+            return false;
+        }
     }
     match (normalize_version(ca), normalize_version(cb)) {
         (Ok(va), Ok(vb)) => va == vb,
@@ -952,10 +1101,14 @@ pub async fn fetch_text_checked(
     )
     .await?;
 
-    tokio::time::timeout(METADATA_TIMEOUT, response.text())
-        .await
-        .map_err(|_| timeout_error_message(context, suggest_vpn_on_timeout))?
-        .map_err(|err| format_reqwest_error(context, &err, suggest_vpn_on_timeout))
+    read_text_limited(
+        response,
+        MAX_TEXT_RESPONSE_BYTES,
+        METADATA_TIMEOUT,
+        context,
+        suggest_vpn_on_timeout,
+    )
+    .await
 }
 
 /// Универсальная потоковая загрузка файла в `target_path` с произвольным callback прогресса и отменой.
@@ -989,6 +1142,7 @@ where
             suggest_vpn_on_timeout,
             None,
             &[],
+            true,
         ),
     )
     .await
@@ -1086,6 +1240,12 @@ where
             AssetFetchError::Other(format!("Не удалось завершить запись скачанного файла: {err}"))
         })?;
 
+        if downloaded_bytes == 0 {
+            return Err(AssetFetchError::Other(
+                "Сервер вернул пустой файл (0 байт)".to_string(),
+            ));
+        }
+
         if let (Some(expected), Some(digest)) = (expected_sha256, hasher) {
             let actual = encode_lower_hex(&digest.finalize());
             if !actual.eq_ignore_ascii_case(expected.trim()) {
@@ -1136,9 +1296,10 @@ pub fn build_unique_temp_path(app_id: &str, filename: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
     let pid = std::process::id();
 
-    std::env::temp_dir().join(format!("obnovshik-{safe_id}-{pid}-{nonce}.{ext}"))
+    std::env::temp_dir().join(format!("obnovshik-{safe_id}-{pid}-{nonce}-{seq}.{ext}"))
 }
 
 pub fn emit_progress(app_handle: &AppHandle, event: InstallProgressEvent) {
@@ -1153,27 +1314,6 @@ async fn send_get_checked(
     suggest_vpn_on_timeout: bool,
     request_timeout: Option<Duration>,
 ) -> Result<Response, String> {
-    send_get_checked_with_headers(
-        client,
-        url,
-        policy,
-        context,
-        suggest_vpn_on_timeout,
-        request_timeout,
-        &[],
-    )
-    .await
-}
-
-async fn send_get_checked_with_headers(
-    client: &Client,
-    url: &str,
-    policy: &RedirectPolicy,
-    context: &str,
-    suggest_vpn_on_timeout: bool,
-    request_timeout: Option<Duration>,
-    extra_headers: &[(&str, &str)],
-) -> Result<Response, String> {
     send_get_checked_raw(
         client,
         url,
@@ -1181,12 +1321,14 @@ async fn send_get_checked_with_headers(
         context,
         suggest_vpn_on_timeout,
         request_timeout,
-        extra_headers,
+        &[],
+        false,
     )
     .await
     .map_err(FetchHttpError::into_message)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_get_checked_raw(
     client: &Client,
     url: &str,
@@ -1195,15 +1337,46 @@ pub(crate) async fn send_get_checked_raw(
     suggest_vpn_on_timeout: bool,
     request_timeout: Option<Duration>,
     extra_headers: &[(&str, &str)],
+    allow_cdn_redirects: bool,
 ) -> Result<Response, FetchHttpError> {
+    send_get_checked_with_validator(
+        client,
+        url,
+        context,
+        suggest_vpn_on_timeout,
+        request_timeout,
+        extra_headers,
+        |parsed, is_initial| {
+            validate_url_for_hop_with_cdn(parsed, policy, is_initial, allow_cdn_redirects)
+        },
+    )
+    .await
+}
+
+pub(crate) async fn send_get_checked_with_validator<V>(
+    client: &Client,
+    url: &str,
+    context: &str,
+    suggest_vpn_on_timeout: bool,
+    request_timeout: Option<Duration>,
+    extra_headers: &[(&str, &str)],
+    mut validate_hop: V,
+) -> Result<Response, FetchHttpError>
+where
+    V: FnMut(&Url, bool) -> Result<(), String>,
+{
     let mut current = Url::parse(url)
         .map_err(|err| FetchHttpError::Other(format!("Некорректный URL {context}: {err}")))?;
-    validate_url_for_hop(&current, policy, true).map_err(FetchHttpError::Other)?;
+    validate_hop(&current, true).map_err(FetchHttpError::Other)?;
+    let initial_origin = current.origin();
+    let mut send_extra_headers = true;
 
     for _ in 0..=MAX_DOWNLOAD_REDIRECTS {
         let mut builder = client.get(current.clone());
-        for (name, value) in extra_headers {
-            builder = builder.header(*name, *value);
+        if send_extra_headers {
+            for (name, value) in extra_headers {
+                builder = builder.header(*name, *value);
+            }
         }
         if let Some(timeout) = request_timeout {
             builder = builder.timeout(timeout);
@@ -1231,7 +1404,10 @@ pub(crate) async fn send_get_checked_raw(
             let next = current.join(location.trim()).map_err(|err| {
                 FetchHttpError::Other(format!("Некорректный URL перенаправления {context}: {err}"))
             })?;
-            validate_url_for_hop(&next, policy, false).map_err(FetchHttpError::Other)?;
+            validate_hop(&next, false).map_err(FetchHttpError::Other)?;
+            if next.origin() != initial_origin {
+                send_extra_headers = false;
+            }
             current = next;
             continue;
         }
@@ -1256,12 +1432,26 @@ pub fn validate_url_for_hop(
     policy: &RedirectPolicy,
     is_initial: bool,
 ) -> Result<(), String> {
+    validate_url_for_hop_with_cdn(parsed, policy, is_initial, !is_initial)
+}
+
+pub(crate) fn validate_url_for_hop_with_cdn(
+    parsed: &Url,
+    policy: &RedirectPolicy,
+    is_initial: bool,
+    allow_github_cdn: bool,
+) -> Result<(), String> {
     if parsed.scheme() != "https" {
         return Err(format!("Отклонён незащищённый (не HTTPS) URL: {parsed}"));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "Отклонён URL с учётными данными: {parsed}"
+        ));
+    }
     match policy {
         RedirectPolicy::GithubOnly => {
-            if !is_official_github_url(parsed, !is_initial) {
+            if !is_official_github_url(parsed, allow_github_cdn) {
                 return Err(format!(
                     "Заблокирован переход не на официальный домен GitHub: {parsed}"
                 ));
@@ -1273,11 +1463,21 @@ pub fn validate_url_for_hop(
                     "Заблокирован переход на неразрешённый домен: {parsed}"
                 ));
             }
+            if is_disallowed_redirect_host(parsed) {
+                return Err(format!(
+                    "Заблокирован переход на локальный или приватный адрес: {parsed}"
+                ));
+            }
         }
         RedirectPolicy::MirrorWithVerifiedHash(initial_hosts) => {
             if is_initial && !is_allowed_https_url(parsed, initial_hosts) {
                 return Err(format!(
                     "Начальный адрес не входит в allowed_hosts: {parsed}"
+                ));
+            }
+            if is_disallowed_redirect_host(parsed) {
+                return Err(format!(
+                    "Заблокирован переход на локальный или приватный адрес: {parsed}"
                 ));
             }
         }
@@ -1628,6 +1828,247 @@ mod tests {
 
         let _ = cancel_task.await;
         server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_ssrf_ips_and_local_hosts_in_mirror_redirects() -> Result<(), String> {
+        for raw_ip in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "0.10.20.30",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "169.254.169.254",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.5",
+            "::ffff:169.254.169.254",
+            "::ffff:192.168.0.1",
+        ] {
+            let ip: IpAddr = raw_ip.parse().map_err(|e| format!("{raw_ip}: {e}"))?;
+            assert!(
+                is_disallowed_redirect_ip(ip),
+                "expected IP to be blocked: {raw_ip}"
+            );
+        }
+
+        for raw_ip in ["8.8.8.8", "172.15.0.1", "172.32.0.1", "1.1.1.1", "2606:4700::1", "::ffff:8.8.8.8"] {
+            let ip: IpAddr = raw_ip.parse().map_err(|e| format!("{raw_ip}: {e}"))?;
+            assert!(
+                !is_disallowed_redirect_ip(ip),
+                "expected public IP to be allowed: {raw_ip}"
+            );
+        }
+
+        let mirror_policy = RedirectPolicy::MirrorWithVerifiedHash(vec!["cdn.example.org".to_string()]);
+        for blocked in [
+            "https://localhost/file.exe",
+            "https://localhost./file.exe",
+            "https://sub.localhost/file.exe",
+            "https://nas.local/file.exe",
+            "https://nas.local./file.exe",
+            "https://127.0.0.1/file.exe",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.1.2.3/file.exe",
+            "https://[::ffff:127.0.0.1]/file.exe",
+            "https://[fe80::1]/file.exe",
+            "https://[fd00::1]/file.exe",
+            "https://user:pass@mirror.example.net/file.exe",
+        ] {
+            let parsed = Url::parse(blocked).map_err(|e| e.to_string())?;
+            assert!(
+                validate_url_for_hop(&parsed, &mirror_policy, false).is_err(),
+                "expected mirror hop to be rejected: {blocked}"
+            );
+        }
+
+        let ok_mirror = Url::parse("https://mirror.example.net/file.exe").map_err(|e| e.to_string())?;
+        assert!(validate_url_for_hop(&ok_mirror, &mirror_policy, false).is_ok());
+
+        let ok_domain = Url::parse("https://notlocalhost.example.com/file.exe").map_err(|e| e.to_string())?;
+        assert!(!is_disallowed_redirect_host(&ok_domain));
+        Ok(())
+    }
+
+    #[test]
+    fn hardens_official_github_url_checks() -> Result<(), String> {
+        let obj = Url::parse("https://objects.githubusercontent.com/asset").map_err(|e| e.to_string())?;
+        let rel = Url::parse("https://release-assets.githubusercontent.com/asset").map_err(|e| e.to_string())?;
+        let ghr = Url::parse("https://github-releases.githubusercontent.com/asset").map_err(|e| e.to_string())?;
+        let raw = Url::parse("https://raw.githubusercontent.com/o/r/main/f").map_err(|e| e.to_string())?;
+        let evil_sub = Url::parse("https://evil.githubusercontent.com/asset").map_err(|e| e.to_string())?;
+        let bad_port = Url::parse("https://github.com:8443/o/r").map_err(|e| e.to_string())?;
+        let userinfo = Url::parse("https://user:pass@github.com/o/r").map_err(|e| e.to_string())?;
+
+        for allowed in [&obj, &rel, &ghr] {
+            assert!(is_official_github_url(allowed, true));
+            assert!(!is_official_github_url(allowed, false));
+        }
+        assert!(!is_official_github_url(&raw, true));
+        assert!(!is_official_github_url(&evil_sub, true));
+        assert!(!is_official_github_url(&bad_port, true));
+        assert!(!is_official_github_url(&userinfo, true));
+        assert!(validate_url_for_hop_with_cdn(&obj, &RedirectPolicy::GithubOnly, false, false).is_err());
+        assert!(validate_url_for_hop_with_cdn(&obj, &RedirectPolicy::GithubOnly, false, true).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_tag_without_double_encoding_and_distinguishes_build_metadata() -> Result<(), String> {
+        let tag = extract_tag_from_location(
+            "https://github.com/owner/repo/releases/tag/v1.0%2Bbuild%201",
+            "owner/repo",
+        )?;
+        assert_eq!(tag, "v1.0+build 1");
+        assert_eq!(encode_url_path_segment(&tag), "v1.0%2Bbuild%201");
+        assert!(is_same_release_tag("v1.0+build 1", "v1.0%2Bbuild%201"));
+        assert!(is_same_release_tag("v1.0+build 1", "v1.0+build 1"));
+        assert!(!is_same_release_tag("v1.0+build 1", "v1.0+build 2"));
+        assert!(!is_same_release_tag("v1.0+build 1", "v1.0"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_registry_handles_reregister_and_shutdown_atomically() {
+        let registry = DownloadCancelRegistry::new();
+        let reg1 = registry.register("same-key");
+        let mut reg2 = registry.register("same-key");
+
+        // Повторная регистрация отменяет предыдущую.
+        assert!(*reg1.rx.borrow());
+        assert!(!*reg2.rx.borrow());
+
+        // Drop старого guard не должен удалять новый CancelEntry.
+        drop(reg1);
+        assert!(registry.cancel("same-key"));
+        assert!(*reg2.rx.borrow_and_update());
+        drop(reg2);
+
+        // После shutdown новая регистрация сразу создаётся отменённой.
+        registry.shutdown_and_cancel_all(Duration::from_millis(200)).await;
+        let after_shutdown = registry.register("late-key");
+        assert!(*after_shutdown.rx.borrow());
+    }
+
+    #[test]
+    fn builds_distinct_temp_paths_on_consecutive_calls() {
+        let p1 = build_unique_temp_path("app", "setup.exe");
+        let p2 = build_unique_temp_path("app", "setup.exe");
+        assert_ne!(p1, p2);
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_text_response_and_empty_download() -> Result<(), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let server = tokio::spawn(async move {
+            if let Ok((mut s1, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s1.read(&mut buf).await;
+                let body = "x".repeat(256);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = s1.write_all(resp.as_bytes()).await;
+            }
+            if let Ok((mut s2, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s2.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                let _ = s2.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().map_err(|e| e.to_string())?;
+        let resp1 = client.get(format!("http://{addr}/big")).send().await.map_err(|e| e.to_string())?;
+        let too_big = read_text_limited(resp1, 64, Duration::from_secs(5), "test", false).await;
+        assert!(too_big.is_err());
+
+        let resp2 = client.get(format!("http://{addr}/empty")).send().await.map_err(|e| e.to_string())?;
+        let empty_path = build_unique_temp_path("empty-test", "a.exe");
+        let empty_res = stream_response_to_file_checked(
+            resp2,
+            TempFileGuard::new(empty_path.clone()),
+            None,
+            false,
+            None,
+            |_, _, _| {},
+        )
+        .await;
+        assert!(empty_res.is_err());
+        assert!(!empty_path.exists());
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn strips_extra_headers_on_cross_origin_redirect() -> Result<(), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let l1 = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+        let l2 = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+        let addr1 = l1.local_addr().map_err(|e| e.to_string())?;
+        let addr2 = l2.local_addr().map_err(|e| e.to_string())?;
+
+        let (hdr_tx, hdr_rx) = tokio::sync::oneshot::channel::<String>();
+        let server1 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = l1.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = format!("HTTP/1.1 302 Found\r\nLocation: http://{addr2}/final\r\nContent-Length: 0\r\n\r\n");
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let server2 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = l2.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let _ = hdr_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            }
+        });
+
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resp = send_get_checked_with_validator(
+            &client,
+            &format!("http://{addr1}/start"),
+            "test",
+            false,
+            Some(Duration::from_secs(5)),
+            &[("X-Custom-Secret", "top-secret")],
+            |u, _| {
+                if u.host_str() == Some("127.0.0.1") {
+                    Ok(())
+                } else {
+                    Err("blocked".to_string())
+                }
+            },
+        )
+        .await
+        .map_err(|e| e.into_message())?;
+        let body = read_text_limited(resp, 64, Duration::from_secs(5), "test", false).await?;
+        assert_eq!(body, "ok");
+        let received_req = hdr_rx.await.map_err(|e| e.to_string())?.to_ascii_lowercase();
+        assert!(!received_req.contains("x-custom-secret"));
+
+        server1.abort();
+        server2.abort();
         Ok(())
     }
 }

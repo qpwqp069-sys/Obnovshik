@@ -1,13 +1,18 @@
 use crate::logger;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 const SETTINGS_FILE_NAME: &str = "settings.json";
+const RENAME_RETRY_DELAYS_MS: &[u64] = &[25, 50, 100];
 
 static SETTINGS_FILE_MUTEX: Mutex<()> = Mutex::new(());
+static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 fn default_auto_check_updates() -> bool {
     true
@@ -56,15 +61,16 @@ impl Default for AppSettings {
 }
 
 /// Управляемое состояние настроек с мгновенным неблокирующим чтением (в т.ч. в обработчиках событий окна).
+/// Дисковый I/O выполняется вне `RwLock::write()` и вне async-потоков Tokio.
 pub struct SettingsState {
-    inner: RwLock<AppSettings>,
+    inner: Arc<RwLock<AppSettings>>,
 }
 
 impl SettingsState {
     pub fn load_or_default() -> Self {
         let loaded = load_settings();
         Self {
-            inner: RwLock::new(loaded),
+            inner: Arc::new(RwLock::new(loaded)),
         }
     }
 
@@ -75,16 +81,24 @@ impl SettingsState {
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
-    pub fn save_and_update(&self, next: AppSettings) -> Result<AppSettings, String> {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+    pub async fn save_and_update(&self, next: AppSettings) -> Result<AppSettings, String> {
         let updated = AppSettings {
             auto_check_updates: next.auto_check_updates,
             close_behavior: next.close_behavior,
             tray_completion_behavior: next.tray_completion_behavior,
         };
-        save_settings_to_path(&settings_file_path(), &updated)?;
-        *guard = updated.clone();
-        Ok(updated)
+        let inner = Arc::clone(&self.inner);
+        let path = settings_file_path();
+
+        tokio::task::spawn_blocking(move || {
+            let _file_guard = SETTINGS_FILE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            save_settings_to_path_unlocked(&path, &updated)?;
+            let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
+            *guard = updated.clone();
+            Ok(updated)
+        })
+        .await
+        .map_err(|err| format!("Сбой фонового сохранения настроек: {err}"))?
     }
 }
 
@@ -98,6 +112,62 @@ pub fn load_settings() -> AppSettings {
     load_settings_from_path(&settings_file_path())
 }
 
+fn parse_settings_tolerant(raw: &str, path: &Path) -> AppSettings {
+    let value: Value = match serde_json::from_str(raw) {
+        Ok(val) => val,
+        Err(err) => {
+            logger::log_line(&format!(
+                "Файл настроек {} повреждён или имеет неверный формат ({err}); применены настройки по умолчанию",
+                path.display()
+            ));
+            return AppSettings::default();
+        }
+    };
+
+    let Some(obj) = value.as_object() else {
+        logger::log_line(&format!(
+            "Файл настроек {} не является JSON-объектом; применены настройки по умолчанию",
+            path.display()
+        ));
+        return AppSettings::default();
+    };
+
+    let mut settings = AppSettings::default();
+
+    if let Some(val) = obj.get("auto_check_updates") {
+        if let Some(flag) = val.as_bool() {
+            settings.auto_check_updates = flag;
+        } else {
+            logger::log_line(&format!(
+                "Некорректное значение поля auto_check_updates в {}; применено значение по умолчанию",
+                path.display()
+            ));
+        }
+    }
+
+    if let Some(val) = obj.get("close_behavior") {
+        match serde_json::from_value::<CloseBehavior>(val.clone()) {
+            Ok(parsed) => settings.close_behavior = parsed,
+            Err(err) => logger::log_line(&format!(
+                "Неизвестное значение close_behavior в {} ({err}); поле сброшено к значению по умолчанию",
+                path.display()
+            )),
+        }
+    }
+
+    if let Some(val) = obj.get("tray_completion_behavior") {
+        match serde_json::from_value::<TrayCompletionBehavior>(val.clone()) {
+            Ok(parsed) => settings.tray_completion_behavior = parsed,
+            Err(err) => logger::log_line(&format!(
+                "Неизвестное значение tray_completion_behavior в {} ({err}); поле сброшено к значению по умолчанию",
+                path.display()
+            )),
+        }
+    }
+
+    settings
+}
+
 fn load_settings_from_path(path: &Path) -> AppSettings {
     let _guard = SETTINGS_FILE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     match std::fs::read_to_string(path) {
@@ -105,16 +175,7 @@ fn load_settings_from_path(path: &Path) -> AppSettings {
             if raw.trim().is_empty() {
                 return AppSettings::default();
             }
-            match serde_json::from_str::<AppSettings>(&raw) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    logger::log_line(&format!(
-                        "Файл настроек {} повреждён или имеет неверный формат ({err}); применены настройки по умолчанию",
-                        path.display()
-                    ));
-                    AppSettings::default()
-                }
-            }
+            parse_settings_tolerant(&raw, path)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => AppSettings::default(),
         Err(err) => {
@@ -127,10 +188,14 @@ fn load_settings_from_path(path: &Path) -> AppSettings {
     }
 }
 
-/// Атомарно сохраняет настройки на диск через временный файл и `rename`.
+/// Атомарно сохраняет настройки на диск через уникальный временный файл, `sync_all` и `rename` с повторами.
+#[cfg(test)]
 fn save_settings_to_path(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let _guard = SETTINGS_FILE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    save_settings_to_path_unlocked(path, settings)
+}
 
+fn save_settings_to_path_unlocked(path: &Path, settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
             format!(
@@ -143,7 +208,8 @@ fn save_settings_to_path(path: &Path, settings: &AppSettings) -> Result<(), Stri
     let serialized = serde_json::to_string_pretty(settings)
         .map_err(|err| format!("Не удалось сериализовать настройки: {err}"))?;
 
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let nonce = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), nonce));
     {
         let mut file = OpenOptions::new()
             .create(true)
@@ -166,15 +232,34 @@ fn save_settings_to_path(path: &Path, settings: &AppSettings) -> Result<(), Stri
             let _ = std::fs::remove_file(&tmp_path);
             format!("Ошибка сброса буфера файла настроек: {err}")
         })?;
+
+        file.sync_all().map_err(|err| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Ошибка синхронизации файла настроек с диском: {err}")
+        })?;
     }
 
-    std::fs::rename(&tmp_path, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!(
-            "Не удалось сохранить файл настроек {}: {err}",
-            path.display()
-        )
-    })
+    let mut last_err = None;
+    for attempt in 0..=RENAME_RETRY_DELAYS_MS.len() {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if let Some(&delay_ms) = RENAME_RETRY_DELAYS_MS.get(attempt) {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
+    let err_msg = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "неизвестная ошибка переименования".to_string());
+    Err(format!(
+        "Не удалось сохранить файл настроек {}: {err_msg}",
+        path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -223,11 +308,69 @@ mod tests {
         save_settings_to_path(&target, &custom)?;
         assert_eq!(load_settings_from_path(&target), custom);
 
-        let tmp_leftover = target.with_extension(format!("json.tmp.{}", std::process::id()));
-        assert!(!tmp_leftover.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(base.join("nested"))
+            .expect("read nested dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
+    }
+
+    #[test]
+    fn unknown_enum_value_resets_only_invalid_field_and_preserves_others() {
+        let base = std::env::temp_dir().join(format!(
+            "obnovshik-settings-enum-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        let path = base.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "auto_check_updates": false,
+                "close_behavior": "minimize_to_tray",
+                "tray_completion_behavior": "some_future_mode"
+            }"#,
+        )
+        .expect("write settings with unknown enum");
+
+        let parsed = load_settings_from_path(&path);
+        assert_eq!(
+            parsed,
+            AppSettings {
+                auto_check_updates: false,
+                close_behavior: CloseBehavior::MinimizeToTray,
+                tray_completion_behavior: TrayCompletionBehavior::NotifyOnly,
+            }
+        );
+
+        let path2 = base.join("settings2.json");
+        std::fs::write(
+            &path2,
+            r#"{
+                "auto_check_updates": false,
+                "close_behavior": "unknown_close",
+                "tray_completion_behavior": "notify_and_exit"
+            }"#,
+        )
+        .expect("write settings with unknown close_behavior");
+
+        let parsed2 = load_settings_from_path(&path2);
+        assert_eq!(
+            parsed2,
+            AppSettings {
+                auto_check_updates: false,
+                close_behavior: CloseBehavior::Exit,
+                tray_completion_behavior: TrayCompletionBehavior::NotifyAndExit,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

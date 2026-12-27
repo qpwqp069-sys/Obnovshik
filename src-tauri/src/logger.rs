@@ -2,7 +2,7 @@ use crate::downloads_state::resolve_downloads_dir;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, TryLockError};
 use std::time::Instant;
 
 const APP_DIR_NAME: &str = "Obnovshik";
@@ -24,11 +24,15 @@ pub struct ExportedLogFile {
     pub file_path: String,
 }
 
+fn resolve_base_data_dir_with_flag() -> (PathBuf, bool) {
+    match std::env::var_os("LOCALAPPDATA").filter(|val| !val.is_empty()) {
+        Some(val) => (PathBuf::from(val), false),
+        None => (std::env::temp_dir(), true),
+    }
+}
+
 fn resolve_base_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|val| !val.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    resolve_base_data_dir_with_flag().0
 }
 
 /// Возвращает путь к директории данных приложения `%LOCALAPPDATA%\Obnovshik` (или `%TEMP%\Obnovshik`).
@@ -57,30 +61,73 @@ fn current_exe_display() -> String {
         .unwrap_or_else(|err| format!("<не удалось определить: {err}>"))
 }
 
-/// Ротирует лог в `obnovshik.log.old` при достижении `max_bytes`, чтобы не терять записи перед ошибкой.
-fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RotateOutcome {
+    NotNeeded,
+    Rotated,
+    Truncated,
+}
+
+/// Ротирует лог в `obnovshik.log.old` при достижении `max_bytes`.
+/// При сбое `rename` сначала пробует удалить старый `.old` и повторить перенос,
+/// а если и это не удалось — усекает текущий лог, исключая бесконечный рост файла.
+fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> RotateOutcome {
     let too_large = std::fs::metadata(path)
         .map(|meta| meta.len() >= max_bytes)
         .unwrap_or(false);
     if !too_large {
-        return false;
+        return RotateOutcome::NotNeeded;
     }
 
     let backup_path = path.with_file_name(LOG_BACKUP_FILE_NAME);
     if std::fs::rename(path, &backup_path).is_ok() {
-        return true;
+        return RotateOutcome::Rotated;
     }
-    // Если переименовать в `.old` не удалось, безопасно обнуляем только после попытки ротации.
-    false
+
+    let _ = std::fs::remove_file(&backup_path);
+    if std::fs::rename(path, &backup_path).is_ok() {
+        return RotateOutcome::Rotated;
+    }
+
+    if OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .is_ok()
+    {
+        return RotateOutcome::Truncated;
+    }
+
+    RotateOutcome::NotNeeded
+}
+
+fn write_rotate_marker(file: &mut std::fs::File, outcome: RotateOutcome) {
+    match outcome {
+        RotateOutcome::NotNeeded => {}
+        RotateOutcome::Rotated => {
+            let _ = writeln!(
+                file,
+                "--- Предыдущий лог (≥ 1 МБ) перенесён в {LOG_BACKUP_FILE_NAME} ---"
+            );
+        }
+        RotateOutcome::Truncated => {
+            let _ = writeln!(
+                file,
+                "--- Предыдущий лог (≥ 1 МБ) усечён: не удалось перенести его в {LOG_BACKUP_FILE_NAME} ---"
+            );
+        }
+    }
 }
 
 /// Инициализирует сессию логирования на старте приложения, при необходимости ротирует файл в `.old`
 /// и запускает безопасную одноразовую миграцию `downloads_state.json`.
 pub fn init_session() {
     let _ = START_TIME.set(Instant::now());
-    let data_dir = app_data_dir();
+    let (base_dir, used_temp_fallback) = resolve_base_data_dir_with_flag();
+    let data_dir = base_dir.join(APP_DIR_NAME);
     let path = data_dir.join(LOG_FILE_NAME);
     let exe_display = current_exe_display();
+    let wall_ts = current_local_timestamp_for_log();
 
     {
         let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -91,21 +138,27 @@ pub fn init_session() {
         let rotated = rotate_log_if_needed(&path, MAX_LOG_BYTES);
 
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            if rotated {
+            write_rotate_marker(&mut file, rotated);
+            if used_temp_fallback {
                 let _ = writeln!(
                     file,
-                    "--- Предыдущий лог (≥ 1 МБ) перенесён в {LOG_BACKUP_FILE_NAME} ---"
+                    "[{wall_ts}] [+0мс] ПРЕДУПРЕЖДЕНИЕ: переменная LOCALAPPDATA не задана или пуста; используется временный каталог {}",
+                    data_dir.display()
+                );
+                eprintln!(
+                    "Обновщик: LOCALAPPDATA не задана или пуста; данные и лог пишутся в {}",
+                    data_dir.display()
                 );
             }
             let _ = writeln!(
                 file,
-                "=== Запуск Обновщик v{} (PID {}) ===",
+                "[{wall_ts}] === Запуск Обновщик v{} (PID {}) ===",
                 env!("CARGO_PKG_VERSION"),
                 std::process::id()
             );
             let _ = writeln!(
                 file,
-                "Окружение: version={}, exe={}, app_data_dir={}",
+                "[{wall_ts}] Окружение: version={}, exe={}, app_data_dir={}",
                 env!("CARGO_PKG_VERSION"),
                 exe_display,
                 data_dir.display()
@@ -187,13 +240,14 @@ fn migrate_downloads_state_between_dirs(legacy_dir: &Path, new_dir: &Path) -> Re
     Ok(true)
 }
 
-/// Добавляет диагностическую строку в лог-файл с временной меткой от запуска процесса.
+/// Добавляет диагностическую строку в лог-файл с локальным временем и смещением от запуска процесса.
 pub fn log_line(message: &str) {
     let path = log_file_path();
     let elapsed_ms = START_TIME
         .get_or_init(Instant::now)
         .elapsed()
         .as_millis();
+    let wall_ts = current_local_timestamp_for_log();
 
     let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
@@ -203,14 +257,47 @@ pub fn log_line(message: &str) {
     let rotated = rotate_log_if_needed(&path, MAX_LOG_BYTES);
 
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        if rotated {
-            let _ = writeln!(
-                file,
-                "--- Предыдущий лог (≥ 1 МБ) перенесён в {LOG_BACKUP_FILE_NAME} ---"
-            );
-        }
-        let _ = writeln!(file, "[+{elapsed_ms}мс] {message}");
+        write_rotate_marker(&mut file, rotated);
+        let _ = writeln!(file, "[{wall_ts}] [+{elapsed_ms}мс] {message}");
     }
+}
+
+/// Неблокирующая запись строки для panic-хука: если `LOG_MUTEX` уже удерживается текущим
+/// или другим потоком, пишет в `stderr`, исключая deadlock при панике под блокировкой лога.
+pub fn log_line_try_lock(message: &str) {
+    let path = log_file_path();
+    let elapsed_ms = START_TIME
+        .get()
+        .map(|started| started.elapsed().as_millis())
+        .unwrap_or(0);
+    let wall_ts = current_local_timestamp_for_log();
+
+    if !write_log_line_try_lock(&LOG_MUTEX, &path, &wall_ts, elapsed_ms, message) {
+        eprintln!("[{wall_ts}] [+{elapsed_ms}мс] {message}");
+    }
+}
+
+fn write_log_line_try_lock(
+    mutex: &Mutex<()>,
+    path: &Path,
+    wall_ts: &str,
+    elapsed_ms: u128,
+    message: &str,
+) -> bool {
+    let _guard = match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return false,
+    };
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{wall_ts}] [+{elapsed_ms}мс] {message}");
+    }
+    true
 }
 
 /// Безопасно читает диагностический лог (последние ~200 КБ) для просмотра в интерфейсе.
@@ -280,8 +367,87 @@ fn read_tail_bytes(path: &Path, max_bytes: usize) -> Result<Option<(Vec<u8>, boo
     Ok(Some((buffer, truncated)))
 }
 
+fn read_combined_tail_bytes(
+    log_path: &Path,
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, bool)>, String> {
+    let backup_path = log_path.with_file_name(LOG_BACKUP_FILE_NAME);
+    let current_len = match std::fs::metadata(log_path) {
+        Ok(meta) => Some(meta.len()),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "Не удалось получить размер лога {}: {err}",
+                log_path.display()
+            ));
+        }
+    };
+    let backup_len = match std::fs::metadata(&backup_path) {
+        Ok(meta) => Some(meta.len()),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(format!(
+                "Не удалось получить размер архивного лога {}: {err}",
+                backup_path.display()
+            ));
+        }
+    };
+
+    if current_len.is_none() && backup_len.is_none() {
+        return Ok(None);
+    }
+
+    if current_len.unwrap_or(0) >= max_bytes as u64 {
+        let current = read_tail_bytes(log_path, max_bytes)?;
+        return Ok(current.map(|(bytes, cur_truncated)| {
+            (bytes, cur_truncated || backup_len.unwrap_or(0) > 0)
+        }));
+    }
+
+    let current_part = if current_len.is_some() {
+        read_tail_bytes(log_path, max_bytes)?.unwrap_or((Vec::new(), false))
+    } else {
+        (Vec::new(), false)
+    };
+
+    let remaining = max_bytes.saturating_sub(current_part.0.len());
+    let backup_part = if backup_len.unwrap_or(0) > 0 && remaining > 0 {
+        read_tail_bytes(&backup_path, remaining)?.unwrap_or((Vec::new(), false))
+    } else {
+        (Vec::new(), backup_len.unwrap_or(0) > 0)
+    };
+
+    if backup_part.0.is_empty() && current_part.0.is_empty() {
+        return Ok(Some((Vec::new(), false)));
+    }
+    if backup_part.0.is_empty() {
+        return Ok(Some((current_part.0, current_part.1 || backup_part.1)));
+    }
+    if current_part.0.is_empty() {
+        return Ok(Some((backup_part.0, backup_part.1)));
+    }
+
+    let needs_nl = !backup_part.0.ends_with(b"\n");
+    let mut combined =
+        Vec::with_capacity(backup_part.0.len() + usize::from(needs_nl) + current_part.0.len());
+    combined.extend_from_slice(&backup_part.0);
+    if needs_nl {
+        combined.push(b'\n');
+    }
+    combined.extend_from_slice(&current_part.0);
+
+    let mut truncated = backup_part.1 || current_part.1;
+    if combined.len() > max_bytes {
+        let drop_len = combined.len() - max_bytes;
+        combined.drain(..drop_len);
+        truncated = true;
+    }
+
+    Ok(Some((combined, truncated)))
+}
+
 fn read_app_log_from_path(log_path: &Path, max_bytes: usize) -> Result<String, String> {
-    match read_tail_bytes(log_path, max_bytes)? {
+    match read_combined_tail_bytes(log_path, max_bytes)? {
         None => Ok(format_empty_log_notice(
             log_path,
             "Файл диагностического лога пока отсутствует и не содержит записей.",
@@ -312,7 +478,7 @@ fn read_app_log_from_path(log_path: &Path, max_bytes: usize) -> Result<String, S
 }
 
 #[cfg(windows)]
-fn current_local_timestamp_for_filename() -> String {
+fn get_local_system_time() -> windows_sys::Win32::Foundation::SYSTEMTIME {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
@@ -330,11 +496,56 @@ fn current_local_timestamp_for_filename() -> String {
     unsafe {
         GetLocalTime(&mut st);
     }
+    st
+}
 
+#[cfg(windows)]
+fn current_local_timestamp_for_log() -> String {
+    let st = get_local_system_time();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+    )
+}
+
+#[cfg(windows)]
+fn current_local_timestamp_for_filename() -> String {
+    let st = get_local_system_time();
     format!(
         "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     )
+}
+
+#[cfg(not(windows))]
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+#[cfg(not(windows))]
+fn current_local_timestamp_for_log() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let days = total_secs.div_euclid(86_400);
+    let sod = total_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+    let millis = dur.subsec_millis();
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}.{millis:03} UTC")
 }
 
 #[cfg(not(windows))]
@@ -346,7 +557,7 @@ fn current_local_timestamp_for_filename() -> String {
     format!("unix-{secs}")
 }
 
-/// Экспортирует текущий `obnovshik.log` в системную папку «Загрузки» как `.txt`,
+/// Экспортирует склеенные `obnovshik.log.old` + `obnovshik.log` (хвост до 2 МБ) в папку «Загрузки» как `.txt`,
 /// добавляя в конец версию приложения и (при наличии) текст ошибки фронтенда.
 pub fn export_log_to_downloads(frontend_error: Option<String>) -> Result<ExportedLogFile, String> {
     let downloads_dir = resolve_downloads_dir()?;
@@ -354,7 +565,7 @@ pub fn export_log_to_downloads(frontend_error: Option<String>) -> Result<Exporte
 
     let snapshot = {
         let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        read_tail_bytes(&log_path, MAX_EXPORT_LOG_BYTES)?
+        read_combined_tail_bytes(&log_path, MAX_EXPORT_LOG_BYTES)?
     };
 
     let timestamp = current_local_timestamp_for_filename();
@@ -691,15 +902,96 @@ mod tests {
         let initial = "x".repeat(200);
         std::fs::write(&log_path, &initial).expect("write initial log");
 
-        assert!(!rotate_log_if_needed(&log_path, 500));
+        assert_eq!(rotate_log_if_needed(&log_path, 500), RotateOutcome::NotNeeded);
         assert!(log_path.exists());
         assert!(!backup_path.exists());
 
-        assert!(rotate_log_if_needed(&log_path, 100));
+        assert_eq!(rotate_log_if_needed(&log_path, 100), RotateOutcome::Rotated);
         assert!(!log_path.exists());
         assert_eq!(
             std::fs::read_to_string(&backup_path).expect("read rotated backup"),
             initial
         );
+    }
+
+    #[test]
+    fn rotates_replaces_existing_old_and_truncates_when_rename_impossible() {
+        let root = TempTestDir::new("rotate-fallback");
+        let log_path = root.0.join(LOG_FILE_NAME);
+        let backup_path = root.0.join(LOG_BACKUP_FILE_NAME);
+
+        std::fs::write(&backup_path, "stale-old").expect("write stale backup");
+        let fresh = "y".repeat(200);
+        std::fs::write(&log_path, &fresh).expect("write current log");
+        assert_eq!(rotate_log_if_needed(&log_path, 100), RotateOutcome::Rotated);
+        assert_eq!(
+            std::fs::read_to_string(&backup_path).expect("read replaced backup"),
+            fresh
+        );
+
+        // Делаем backup_path непустым каталогом, чтобы и rename, и remove_file гарантированно не прошли.
+        let _ = std::fs::remove_file(&backup_path);
+        std::fs::create_dir_all(backup_path.join("lock-entry")).expect("create blocking dir");
+        std::fs::write(&log_path, "z".repeat(250)).expect("write oversized log");
+        assert_eq!(rotate_log_if_needed(&log_path, 100), RotateOutcome::Truncated);
+        assert_eq!(
+            std::fs::metadata(&log_path).expect("metadata after truncate").len(),
+            0
+        );
+    }
+
+    #[test]
+    fn reads_combined_old_and_current_log_tail() {
+        let root = TempTestDir::new("read-combined");
+        let log_path = root.0.join(LOG_FILE_NAME);
+        let backup_path = root.0.join(LOG_BACKUP_FILE_NAME);
+
+        std::fs::write(&backup_path, "строка-из-старого-лога-1\nстрока-из-старого-лога-2")
+            .expect("write backup log");
+        std::fs::write(&log_path, "строка-из-текущего-лога\n").expect("write current log");
+
+        let full = read_app_log_from_path(&log_path, 4096).expect("read combined");
+        assert!(full.contains("строка-из-старого-лога-1"));
+        assert!(full.contains("строка-из-старого-лога-2"));
+        assert!(full.contains("строка-из-текущего-лога"));
+        assert!(!full.contains('\u{FFFD}'));
+
+        let limited = read_combined_tail_bytes(&log_path, 55)
+            .expect("read limited combined")
+            .expect("present");
+        assert!(limited.1, "combined tail must report truncated=true");
+        let text = String::from_utf8_lossy(&limited.0);
+        assert!(text.contains("строка-из-текущего-лога"));
+    }
+
+    #[test]
+    fn try_lock_skips_write_when_mutex_is_held_and_writes_when_free() {
+        let root = TempTestDir::new("try-lock");
+        let log_path = root.0.join(LOG_FILE_NAME);
+        let mutex = Mutex::new(());
+
+        {
+            let _held = mutex.lock().expect("hold local mutex");
+            let wrote = write_log_line_try_lock(
+                &mutex,
+                &log_path,
+                "2026-12-27 12:00:00.000",
+                15,
+                "PANIC while held",
+            );
+            assert!(!wrote);
+        }
+        assert!(!log_path.exists());
+
+        let wrote = write_log_line_try_lock(
+            &mutex,
+            &log_path,
+            "2026-12-27 12:00:01.000",
+            25,
+            "PANIC when free",
+        );
+        assert!(wrote);
+        let content = std::fs::read_to_string(&log_path).expect("read try_lock output");
+        assert!(content.contains("[2026-12-27 12:00:01.000] [+25мс] PANIC when free"));
     }
 }

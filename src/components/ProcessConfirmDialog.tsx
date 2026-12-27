@@ -39,6 +39,16 @@ export function ProcessConfirmDialog({
       ? runningProcesses.join(", ")
       : (app?.process_name ?? "");
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const isClosingProcessRef = useRef(isClosingProcess);
+  const appRef = useRef(app);
+
+  useEffect(() => {
+    isClosingProcessRef.current = isClosingProcess;
+  }, [isClosingProcess]);
+
+  useEffect(() => {
+    appRef.current = app;
+  }, [app]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -61,7 +71,17 @@ export function ProcessConfirmDialog({
     }
     const reason = dialog.returnValue;
     dialog.returnValue = "";
-    if (reason !== "confirm" && app) {
+    if (isClosingProcessRef.current && appRef.current) {
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {
+          // Диалог уже отключён от DOM.
+        }
+      }
+      return;
+    }
+    if (reason !== "confirm" && appRef.current) {
       onCancel();
     }
   };
@@ -84,12 +104,12 @@ export function ProcessConfirmDialog({
         </div>
 
         <div className="min-w-0 space-y-1.5">
-          <h1
+          <h2
             id="process-confirm-title"
             className="text-base font-semibold text-[#f5f5f5]"
           >
             Программа «{app?.name ?? ""}» запущена
-          </h1>
+          </h2>
           <p className="text-sm leading-relaxed text-[#c2c2c2]">
             Обнаружен работающий процесс{" "}
             <code className="rounded bg-[#1c1c1c] px-1.5 py-0.5 text-xs text-[#e5e5e5]">
